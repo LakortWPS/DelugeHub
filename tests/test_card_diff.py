@@ -43,3 +43,17 @@ def test_four_classes_and_sidecar_is_ignored(tmp_path):
     assert not any("delugyhub_backup.json" in row.rel_path for row in result.rows)
     assert result.unchanged == 1
     assert len(result.rows) == 4
+
+
+def test_path_casing_alone_does_not_create_new_and_missing_rows(tmp_path):
+    root = tmp_path / "sd"
+    (root / "SONGS").mkdir(parents=True)
+    (root / "SONGS" / "Live.XML").write_bytes(b"same song")
+    zip_path = tmp_path / "backup.zip"
+    with zipfile.ZipFile(zip_path, "w") as archive:
+        archive.writestr("songs/live.xml", b"same song")
+
+    result = diff_card_against_zip(root, zip_path, PREFIXES)
+
+    assert result.rows == []
+    assert result.unchanged == 1

@@ -48,29 +48,34 @@ def load_backup_history(backup_dir: Path) -> list[BackupEntry]:
     for zf in sorted(backup_dir.glob("*.zip"), reverse=True):
         meta = _read_meta_from_zip(zf)
         if meta:
-            entries.append(BackupEntry(
-                path=zf,
-                timestamp=datetime.fromisoformat(meta.get("timestamp", "2000-01-01")),
-                label=meta.get("label", zf.stem),
-                sd_root=meta.get("sd_root", ""),
-                size_bytes=zf.stat().st_size,
-                file_count=meta.get("file_count", 0),
-                notes=meta.get("notes", ""),
-                exclude_samples=meta.get("exclude_samples", False),
-            ))
-        else:
-            # ZIP without meta — still include
             try:
-                ts = datetime.fromtimestamp(zf.stat().st_mtime)
+                timestamp = datetime.fromisoformat(meta.get("timestamp", "2000-01-01"))
                 entries.append(BackupEntry(
                     path=zf,
-                    timestamp=ts,
-                    label=zf.stem,
-                    sd_root="",
+                    timestamp=timestamp,
+                    label=meta.get("label", zf.stem),
+                    sd_root=meta.get("sd_root", ""),
                     size_bytes=zf.stat().st_size,
+                    file_count=meta.get("file_count", 0),
+                    notes=meta.get("notes", ""),
+                    exclude_samples=meta.get("exclude_samples", False),
                 ))
-            except Exception:
-                pass
+                continue
+            except (TypeError, ValueError, OSError) as exc:
+                # One malformed sidecar must not prevent other backups appearing.
+                log.warning("Invalid backup metadata in %s: %s", zf, exc)
+        # ZIP without usable metadata — still include it using its mtime.
+        try:
+            ts = datetime.fromtimestamp(zf.stat().st_mtime)
+            entries.append(BackupEntry(
+                path=zf,
+                timestamp=ts,
+                label=zf.stem,
+                sd_root="",
+                size_bytes=zf.stat().st_size,
+            ))
+        except OSError as exc:
+            log.warning("Could not stat backup %s: %s", zf, exc)
     return entries
 
 
@@ -78,7 +83,8 @@ def _read_meta_from_zip(zf_path: Path) -> Optional[dict]:
     try:
         with zipfile.ZipFile(zf_path, "r") as z:
             if BACKUP_META_FILE in z.namelist():
-                return json.loads(z.read(BACKUP_META_FILE))
+                metadata = json.loads(z.read(BACKUP_META_FILE))
+                return metadata if isinstance(metadata, dict) else None
     except Exception:
         pass
     return None

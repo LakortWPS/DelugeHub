@@ -4,6 +4,7 @@ Parses Deluge XML files (Songs, Kits, Synths) and extracts metadata + sample ref
 """
 import re
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import unescape as _xml_unescape
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -120,7 +121,7 @@ def validate_xml_file(file_path: Path) -> Optional[str]:
     Validate a Deluge XML file using the same robust parser as the rest of
     the app (_parse_xml_robust).
 
-    Returns None if the file is readable/parseable (i.e. DelugeHub and the
+    Returns None if it is readable/parseable (i.e. DelugeHub and the
     Deluge itself can read it), or a short error message string if it is
     genuinely broken.
 
@@ -144,8 +145,8 @@ def validate_xml_text(text: str, context: str = "<string>") -> Optional[str]:
     """
     Like validate_xml_file, but for XML text that is only in memory so far
     (e.g. a staged edit before it is written to disk). Returns None if the
-    text is parseable via the same robust logic the rest of the app and
-    the Deluge itself tolerate, or a short error message if it is broken
+    text is parseable via the same robust logic the rest of the app and the
+    Deluge itself tolerate, or a short error message if it is broken
     beyond what even the lxml recovery pass can salvage.
     """
     try:
@@ -180,7 +181,7 @@ _SOUND_TOKEN_RE = re.compile(r"</sound>|<sound(?:\s[^>]*)?>")
 _KITROW_TOKEN_RE = re.compile(r"</kitRow>|<kitRow(?:\s[^>]*)?>")
 _OSC1_OPEN_RE = re.compile(r"<osc1(?:\s[^>]*)?>")
 _SAMPLE_ATTR_RE = re.compile(
-    r"""(?:fileName|filePath)\s*=\s*["']([^"']+)["']"""
+    r"""(?:fileName|filePath)\s*=\s*[\"']([^\"']+)[\"']"""
 )
 _SAMPLE_TEXT_RE = re.compile(
     r"<(?:fileName|filePath|audioFileHolder)>\s*([^<]+?)\s*</(?:fileName|filePath|audioFileHolder)>"
@@ -597,7 +598,10 @@ def _first_path_in_span(text: str, span) -> Optional[str]:
     chunk = text[span[0]:span[1]]
     for regex in (_SAMPLE_ATTR_RE, _SAMPLE_TEXT_RE):
         for match in regex.finditer(chunk):
-            value = match.group(1).strip()
+            # Raw XML can encode path characters as entities; decode before matching.
+            value = _xml_unescape(
+                match.group(1).strip(), {"&quot;": '"', "&apos;": "'"}
+            )
             if value and _looks_like_sample_path(value):
                 return value
     return None
@@ -665,22 +669,26 @@ def assign_folder_to_pads(xml_text: str, pad_rels: list) -> str:
     for index, new_rel in enumerate(pad_rels or []):
         if new_rel is None or index >= len(spans):
             continue
-        new_fwd = str(new_rel).replace("\\", "/")
+        new_plain = str(new_rel).replace("\\", "/")
         old = current[index]
         if old:
-            if old == new_fwd:
+            if old == new_plain:
                 continue
             occurrence = sum(1 for earlier in current[:index] if earlier == old)
             old_bwd = old.replace("/", "\\")
-            new_bwd = new_fwd.replace("/", "\\")
-            found = _find_nth_path_occurrence(xml_text, old, old_bwd, occurrence)
+            new_plain_bwd = new_plain.replace("/", "\\")
+            new_fwd = _xml_attr(new_plain)
+            new_bwd = _xml_attr(new_plain_bwd)
+            found = _find_nth_path_occurrence(
+                xml_text, _xml_attr(old), _xml_attr(old_bwd), occurrence
+            )
             if found is None:
                 continue
             at, length, is_fwd = found
             replacement = new_fwd if is_fwd else new_bwd
             edits.append((at, at + length, replacement))
         else:
-            edit = _osc1_filename_edit(xml_text, spans[index], new_fwd)
+            edit = _osc1_filename_edit(xml_text, spans[index], new_plain)
             if edit is not None:
                 edits.append(edit)
     if not edits:
@@ -866,18 +874,15 @@ def parse_song(file_path: Path, sd_root: Path) -> Optional[Song]:
             except ValueError:
                 pass
 
-        # Track count — try Deluge tag names across firmware versions:
-        #   <instrumentTrack>  (most common, newer firmware)
-        #   <audioTrack>       (audio clip tracks)
-        #   <track>            (older firmware)
-        #   <instrument>       (legacy)
-        track_count = 0
-        for tag in (".//instrumentTrack", ".//audioTrack",
-                    ".//track", ".//instrument"):
-            found = root.findall(tag)
-            if found:
-                track_count = len(found)
-                break
+        # Current firmware can mix instrument and audio tracks; count both.
+        # Older firmware uses one of the legacy tag families instead.
+        instrument_tracks = root.findall(".//instrumentTrack")
+        audio_tracks = root.findall(".//audioTrack")
+        if instrument_tracks or audio_tracks:
+            track_count = len(instrument_tracks) + len(audio_tracks)
+        else:
+            legacy_tracks = root.findall(".//track")
+            track_count = len(legacy_tracks) if legacy_tracks else len(root.findall(".//instrument"))
 
         sample_refs = _collect_sample_refs(root, sd_root)
 
