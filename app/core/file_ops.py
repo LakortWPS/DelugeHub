@@ -4,6 +4,7 @@ All destructive file ops: move, rename, delete samples + auto-update XML referen
 """
 import hashlib
 import logging
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,31 +27,30 @@ def invalidate_xml_cache(sd_root=None) -> None:
         _xml_file_cache.pop(sd_root, None)
 
 
-# Encodings Deluge firmware is known to write XML files with.
-# We try these in order and fall back to latin-1 (which never raises).
-_XML_ENCODINGS = ("utf-8-sig", "utf-8", "latin-1")
+# Byte-oriented reading is intentional: Path.read_text() performs universal
+# newline conversion and writing with utf-8-sig adds a BOM to every file.
+_XML_ENCODINGS = ("utf-8", "latin-1")
 
 
 def _read_xml(path: Path) -> tuple[str, str]:
-    """
-    Read an XML file and return (content, encoding_used).
-    Tries UTF-8-BOM, UTF-8, then Latin-1 as a safe fallback.
-    Never uses errors='replace', so the round-trip is lossless.
-    """
+    """Return (text, encoding) without changing BOMs or line endings."""
+    data = path.read_bytes()
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig"), "utf-8-sig"
     for enc in _XML_ENCODINGS:
         try:
-            return path.read_text(encoding=enc), enc
+            return data.decode(enc), enc
         except UnicodeDecodeError:
             continue
-    # Should be unreachable — latin-1 accepts every byte value.
+    # latin-1 accepts every byte value, so this is unreachable.
     raise RuntimeError(f"Could not decode {path} with any known encoding")
 
 
 def _write_xml(path: Path, content: str, encoding: str = "utf-8") -> None:
-    """Atomarer Schreibvorgang via Temp-Datei + rename."""
+    """Atomically write exactly the supplied text, preserving its newlines."""
     tmp = path.with_suffix(".tmp")
     try:
-        tmp.write_text(content, encoding=encoding)
+        tmp.write_bytes(content.encode(encoding))
         tmp.replace(path)
     except OSError:
         tmp.unlink(missing_ok=True)
@@ -74,17 +74,24 @@ def _all_xml_files(sd_root: Path) -> list[Path]:
 
 # A sample path in Deluge XML is either attribute text (fileName="…") or
 # element text (<fileName>…</fileName>). A bare substring match would also
-# hit a longer filename that merely starts with the same characters
-# (kick.wav inside kick.wav2).
+# hit a longer filename that merely starts with the same characters.
 _PATH_BEFORE = {'"', '>'}
 _PATH_AFTER = {'"', '<'}
 
 
+def _xml_path_text(value: str) -> str:
+    """Escape a path for its XML attribute/element-text representation."""
+    return (value.replace("&", "&amp;")
+                 .replace("<", "&lt;")
+                 .replace(">", "&gt;")
+                 .replace('"', "&quot;"))
+
+
 def _path_variants(old_rel: str, new_rel: str) -> tuple[str, str, str, str]:
-    old_fwd = old_rel.replace("\\", "/")
-    new_fwd = new_rel.replace("\\", "/")
-    old_bwd = old_rel.replace("/", "\\")
-    new_bwd = new_rel.replace("/", "\\")
+    old_fwd = _xml_path_text(old_rel.replace("\\", "/"))
+    new_fwd = _xml_path_text(new_rel.replace("\\", "/"))
+    old_bwd = _xml_path_text(old_rel.replace("/", "\\"))
+    new_bwd = _xml_path_text(new_rel.replace("/", "\\"))
     return old_fwd, new_fwd, old_bwd, new_bwd
 
 
@@ -96,16 +103,24 @@ def _is_bounded_path(text: str, start: int, length: int) -> bool:
     return before_ok and after_ok
 
 
+def _find_case_insensitive(text: str, needle: str, pos: int) -> int:
+    if not needle:
+        return -1
+    match = re.search(re.escape(needle), text[pos:], flags=re.IGNORECASE)
+    return pos + match.start() if match else -1
+
+
 def _next_bounded_path(
     text: str, old_fwd: str, old_bwd: str, pos: int
 ) -> Optional[tuple[int, int, bool]]:
     """
-    Next left-to-right match of old_fwd or old_bwd that is a whole path token.
+    Next left-to-right whole-path match, ignoring case as Deluge/FAT does.
     Returns (start, length, matched_forward_variant) or None.
     """
     while True:
-        idx_fwd = text.find(old_fwd, pos) if old_fwd else -1
-        idx_bwd = text.find(old_bwd, pos) if old_bwd and old_bwd != old_fwd else -1
+        idx_fwd = _find_case_insensitive(text, old_fwd, pos)
+        idx_bwd = (_find_case_insensitive(text, old_bwd, pos)
+                   if old_bwd and old_bwd.casefold() != old_fwd.casefold() else -1)
         candidates = []
         if idx_fwd != -1:
             candidates.append((idx_fwd, True, old_fwd))
@@ -139,18 +154,11 @@ def _replace_bounded_paths(
 
 def compute_xml_path_update(xml_file: Path, old_rel: str, new_rel: str) -> Optional[tuple[str, str]]:
     """
-    Compute the result of replacing old_rel with new_rel inside xml_file
-    (text-based replacement, both forward- and back-slash variants), WITHOUT
-    writing anything to disk.
+    Compute a whole-path replacement without writing anything to disk.
 
-    Only whole path tokens are replaced: the match must be preceded by '"' or
-    '>' and followed by '"' or '<'. A shorter path therefore does not rewrite
-    the prefix of a longer filename.
-
-    Returns (new_text, encoding) if the replacement would change the file,
-    or None if old_rel was not found (no change) or the file could not be
-    read. Callers can pass the result into a StagingStore.PendingChange so
-    the edit can be reviewed/undone before being written.
+    Matching ignores case and recognizes XML-escaped paths (for example
+    ``A&amp;B.wav``). Both slash variants are supported. Returns
+    (new_text, encoding), or None when there is no change/read failure.
     """
     try:
         text, enc = _read_xml(xml_file)
@@ -165,13 +173,7 @@ def compute_xml_path_update(xml_file: Path, old_rel: str, new_rel: str) -> Optio
 
 
 def update_xml_path(xml_file: Path, old_rel: str, new_rel: str) -> bool:
-    """
-    Replace old_rel with new_rel inside xml_file (text-based replacement).
-    Handles both forward- and back-slash variants.
-    Preserves the original file encoding so the Deluge can still read it.
-    Writes the change directly to disk (no staging) and returns True if the
-    file was modified.
-    """
+    """Replace references directly on disk; return True only after a write."""
     result = compute_xml_path_update(xml_file, old_rel, new_rel)
     if result is None:
         return False
@@ -187,12 +189,7 @@ def update_xml_path(xml_file: Path, old_rel: str, new_rel: str) -> bool:
 def _find_nth_path_occurrence(
     text: str, old_fwd: str, old_bwd: str, n: int
 ) -> Optional[tuple[int, int, bool]]:
-    """
-    Find the n-th (0-based) bounded occurrence of old_fwd or old_bwd in text,
-    scanning strictly left to right across both slash variants combined.
-    Returns (start_index, match_length, matched_forward_variant) or None
-    if there is no n-th occurrence.
-    """
+    """Find the n-th bounded occurrence across both slash variants."""
     pos = 0
     count = 0
     while True:
@@ -213,28 +210,7 @@ def compute_xml_path_update_at(
     occurrence_index: int,
     source_text: Optional[str] = None,
 ) -> Optional[tuple[str, str]]:
-    """
-    Like compute_xml_path_update, but replaces only the occurrence_index-th
-    (0-based, left-to-right, forward+backward slash variants combined)
-    bounded occurrence of old_rel — not every occurrence, and not a prefix
-    of a longer filename.
-
-    Needed wherever old_rel is not guaranteed to be unique to the specific
-    element being edited - e.g. two kit pads referencing the exact same
-    sample file. A plain compute_xml_path_update() there would repoint
-    every pad using that sample, not just the one the caller means to
-    change. The caller is responsible for determining occurrence_index
-    from the same document-order traversal it used to identify the target
-    element (e.g. counting how many earlier pads share the same path).
-
-    source_text, when given, is edited instead of the bytes on disk. Staging
-    keeps one pending XML body per file, so a second pad edit has to continue
-    from that body. The encoding is still taken from the file on disk when
-    it can be read.
-
-    Returns (new_text, encoding) if the occurrence was found and replacing
-    it would change the file, or None otherwise.
-    """
+    """Replace only one document-order occurrence, optionally in staged text."""
     try:
         if source_text is None:
             text, enc = _read_xml(xml_file)
@@ -246,7 +222,6 @@ def compute_xml_path_update_at(
                 enc = "utf-8"
 
         old_fwd, new_fwd, old_bwd, new_bwd = _path_variants(old_rel, new_rel)
-
         found = _find_nth_path_occurrence(text, old_fwd, old_bwd, occurrence_index)
         if found is None:
             return None
@@ -262,14 +237,13 @@ def compute_xml_path_update_at(
 
 
 def find_referencing_xmls(sd_root: Path, rel_path: str) -> list[Path]:
-    """Return all XML files that contain rel_path."""
-    fwd = rel_path.replace("\\", "/")
-    bwd = rel_path.replace("/", "\\")
+    """Return XML files containing a whole-path reference to rel_path."""
+    old_fwd, _, old_bwd, _ = _path_variants(rel_path, rel_path)
     results = []
     for xml in _all_xml_files(sd_root):
         try:
             text, _ = _read_xml(xml)
-            if fwd in text or bwd in text:
+            if _next_bounded_path(text, old_fwd, old_bwd, 0) is not None:
                 results.append(xml)
         except Exception:
             pass
@@ -279,13 +253,7 @@ def find_referencing_xmls(sd_root: Path, rel_path: str) -> list[Path]:
 def rename_sample(
     sample_abs: Path, new_name: str, sd_root: Path
 ) -> tuple[Optional[Path], list[Path]]:
-    """
-    Rename a sample file and update all XML references.
-    The file is renamed FIRST so that a failure during XML updates still
-    leaves the SD card in a consistent state (file at new location, XMLs
-    may need a follow-up fix — but nothing is lost).
-    Returns (new_abs_path, list_of_updated_xmls).
-    """
+    """Rename a sample file and update all XML references."""
     if not sample_abs.exists():
         return None, []
 
@@ -296,11 +264,8 @@ def rename_sample(
 
     old_rel = str(sample_abs.relative_to(sd_root)).replace("\\", "/")
     new_rel = str(new_abs.relative_to(sd_root)).replace("\\", "/")
-
-    # Rename file first — if this fails, XMLs stay correct.
     sample_abs.rename(new_abs)
 
-    # Now update all XML references.
     updated = []
     for xml in _all_xml_files(sd_root):
         if update_xml_path(xml, old_rel, new_rel):
@@ -313,32 +278,22 @@ def rename_sample(
 def move_sample(
     sample_abs: Path, target_folder: Path, sd_root: Path
 ) -> tuple[Optional[Path], list[Path]]:
-    """
-    Move a sample to target_folder and update all XML references.
-    The file is moved FIRST so that a failure during XML updates still
-    leaves the SD card in a consistent state.
-    Returns (new_abs_path, list_of_updated_xmls).
-    """
+    """Move a sample to target_folder and update all XML references."""
     if not sample_abs.exists():
         return None, []
 
     new_abs = target_folder / sample_abs.name
     if new_abs == sample_abs:
         return sample_abs, []
-
     if new_abs.exists():
         log.warning(f"move_sample: target already exists: {new_abs}")
         return None, []
 
     target_folder.mkdir(parents=True, exist_ok=True)
-
     old_rel = str(sample_abs.relative_to(sd_root)).replace("\\", "/")
     new_rel = str(new_abs.relative_to(sd_root)).replace("\\", "/")
-
-    # Move file first — if this fails, XMLs stay correct.
     shutil.move(str(sample_abs), str(new_abs))
 
-    # Now update all XML references.
     updated = []
     for xml in _all_xml_files(sd_root):
         if update_xml_path(xml, old_rel, new_rel):
@@ -364,11 +319,7 @@ def fix_xml_path(xml_file: Path, old_rel: str, new_rel: str) -> bool:
 
 
 def batch_fix_paths(fixes: list[tuple[Path, str, str]]) -> dict:
-    """
-    Apply multiple path fixes across multiple XML files.
-    fixes: list of (xml_file, old_rel, new_rel)
-    Returns {"fixed": int, "failed": int}
-    """
+    """Apply multiple path fixes across multiple XML files."""
     fixed = 0
     failed = 0
     for xml_file, old_rel, new_rel in fixes:
@@ -394,48 +345,11 @@ _PATH_BOUNDARIES = set("\"'><")
 
 
 def replace_bounded_sample_path(text: str, old_rel: str, new_rel: str) -> str:
-    """
-    Replace old_rel with new_rel only where the match is a whole path token.
-
-    The character immediately before and after the match must be a quote,
-    '>' or '<'. That keeps SAMPLES/a.wav from rewriting SAMPLES/a.wav.bak,
-    which a plain str.replace would do. Forward- and back-slash spellings
-    of old_rel are both considered. The text is not written anywhere.
-    """
+    """Replace whole sample-path tokens without writing them anywhere."""
     if text is None:
         return text
-
-    def _one(src: str, old: str, new: str) -> str:
-        if not old or old == new:
-            return src
-        parts = []
-        i = 0
-        n = len(src)
-        while i < n:
-            j = src.find(old, i)
-            if j < 0:
-                parts.append(src[i:])
-                break
-            end = j + len(old)
-            before_ok = j > 0 and src[j - 1] in _PATH_BOUNDARIES
-            after_ok = end < n and src[end] in _PATH_BOUNDARIES
-            if before_ok and after_ok:
-                parts.append(src[i:j])
-                parts.append(new)
-                i = end
-            else:
-                parts.append(src[i:j + 1])
-                i = j + 1
-        return "".join(parts)
-
-    old_fwd = old_rel.replace("\\", "/")
-    new_fwd = new_rel.replace("\\", "/")
-    old_bwd = old_rel.replace("/", "\\")
-    new_bwd = new_rel.replace("/", "\\")
-    text = _one(text, old_fwd, new_fwd)
-    if old_bwd != old_fwd:
-        text = _one(text, old_bwd, new_bwd)
-    return text
+    old_fwd, new_fwd, old_bwd, new_bwd = _path_variants(old_rel, new_rel)
+    return _replace_bounded_paths(text, old_fwd, new_fwd, old_bwd, new_bwd)
 
 
 @dataclass
@@ -458,13 +372,7 @@ def _sha256_file(path: Path) -> Optional[str]:
 
 
 def identical_sample_groups(samples: list) -> list:
-    """
-    Group samples that share the same size and the same SHA-256.
-
-    Only sizes that occur more than once are hashed. A group is returned
-    only when at least two different paths remain. wasted_bytes is the sum
-    of the sizes minus the largest file (one copy kept).
-    """
+    """Group samples that share the same size and the same SHA-256."""
     by_size: dict = {}
     for sample in samples:
         size = int(getattr(sample, "size_bytes", 0) or 0)
@@ -501,10 +409,7 @@ def identical_sample_groups(samples: list) -> list:
 
 
 def preferred_keep_index(members: list) -> int:
-    """
-    Index of the file to keep: most referenced_by entries, ties keep the
-    earlier index (the first one in the scan).
-    """
+    """Index of the most referenced file; ties keep the earlier index."""
     best = 0
     best_key = None
     for i, sample in enumerate(members):
