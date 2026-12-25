@@ -3,6 +3,7 @@ DelugeHub — Kit Manager Module
 Browse kits, view pad assignments, re-assign samples, normalize and cap volumes.
 """
 import logging
+import re
 import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path

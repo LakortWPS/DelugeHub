@@ -23,6 +23,7 @@ from ..core.file_ops import update_xml_path
 from ..core.staging import StagingStore, PendingChange, ChangeType
 from ..core.volume_utils import vol_to_display, display_to_vol
 from ..core.xml_parser import build_pack_plan, pack_target_rejected, song_needs_newer_firmware
+from ..widgets.table_sort import TableSort
 
 log = logging.getLogger(__name__)
 
@@ -397,6 +398,7 @@ class SongManagerModule(QWidget):
         base = song_needs_newer_firmware(song.earliest_compatible, others)
         if not base:
             return item
+
         item = QTableWidgetItem("neuer")
         item.setToolTip(f"Song braucht {song.earliest_compatible}, Karte sonst bis {base}")
         return item

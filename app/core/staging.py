@@ -66,6 +66,11 @@ class ApplyReport:
     trashed: list[tuple[Path, Path]] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
+    def __iter__(self):
+        """Retain the historical ``success, failed = apply_*()`` interface."""
+        yield self.success
+        yield self.failed
+
 
 def plan_global_replace(
     xml_files: list[Path], find_text: str, replace_text: str,
@@ -201,6 +206,7 @@ class StagingStore:
     def __init__(self):
         self._changes: dict[Path, PendingChange] = {}   # file_path -> change
         self._sd_root: Optional[Path] = None
+        self._autosave_blocked = False
 
     def set_sd_root(self, sd_root: Path) -> None:
         self._sd_root = sd_root
@@ -251,45 +257,61 @@ class StagingStore:
         from .history import move_to_trash
         report = ApplyReport()
         applied_paths = []
-        blocked = self._blocked_rename_sources(changes, dest_root)
-        # DELETE last: an XML_EDIT in the same save must retarget paths
-        # before the sample file they named is moved to the trash.
-        # RENAME stays in its original relative order, ahead of DELETE.
-        ordered = [c for c in changes if c.change_type != ChangeType.DELETE]
-        ordered.extend(c for c in changes if c.change_type == ChangeType.DELETE)
-
+        blocked, targets = self._blocked_rename_sources(changes, dest_root)
+        for source, reason in blocked.items():
+            report.failed += 1
+            report.failures.append(reason)
+        renames = self._ordered_renames(changes, targets, blocked)
+        for source, reason in blocked.items():
+            if not any(reason == existing for existing in report.failures):
+                report.failed += 1
+                report.failures.append(reason)
+        # XML edits first, deletes before renames so a scheduled deletion can
+        # vacate a rename target. Keep all rejected operations pending.
+        ordered = ([c for c in changes if c.change_type == ChangeType.XML_EDIT]
+                   + [c for c in changes if c.change_type == ChangeType.DELETE]
+                   + renames)
+        delete_sources = {c.file_path for c in changes if c.change_type == ChangeType.DELETE}
         for c in ordered:
-            if c.file_path in blocked:
-                failed += 1
+            if c.change_type == ChangeType.RENAME and c.file_path in blocked:
                 continue
             try:
                 target = self._resolve_target(c.file_path, dest_root)
-
                 if c.change_type == ChangeType.XML_EDIT:
                     if dest_root:
                         target.parent.mkdir(parents=True, exist_ok=True)
                     _write_xml(target, c.new_content, c.encoding)
-
                 elif c.change_type == ChangeType.RENAME:
-                    new_path = target.parent / c.new_name
+                    new_path = targets[c.file_path]
+                    if c.file_path in delete_sources:
+                        raise ValueError("Pfad ist zugleich zum Löschen vorgemerkt")
+                    # Recheck after deletes: a target scheduled for deletion may
+                    # still exist when trashing failed; never rely on OS rename semantics.
+                    if new_path != target and new_path.exists():
+                        raise FileExistsError(f"Zieldatei existiert weiterhin: {new_path.name}")
                     if dest_root:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(str(c.file_path), str(new_path))
+                    elif target == new_path and target.name.casefold() == new_path.name.casefold() and target.name != new_path.name:
+                        temp = target.with_name(target.name + ".delugyhub-rename-tmp")
+                        target.rename(temp)
+                        try:
+                            temp.rename(new_path)
+                        except Exception:
+                            temp.rename(target)
+                            raise
                     else:
-                        c.file_path.rename(new_path)
-
+                        target.rename(new_path)
                 elif c.change_type == ChangeType.DELETE:
                     if not dest_root and c.file_path.exists():
                         trash_path = move_to_trash(c.file_path)
                         report.trashed.append((c.file_path, trash_path))
-
                 applied_paths.append(c.file_path)
                 report.success += 1
             except Exception as e:
                 log.error("Staging apply fehlgeschlagen (%s): %s", c.file_path.name, e)
                 report.failed += 1
                 report.failures.append(f"{c.file_path.name}: {e}")
-
         for p in applied_paths:
             self._changes.pop(p, None)
         self._autosave()
@@ -313,18 +335,20 @@ class StagingStore:
         if not rename_changes:
             return {}, targets_by_source
 
-        target_counts: dict[Path, int] = {}
+        target_counts: dict[tuple[Path, str], int] = {}
         for c in rename_changes:
             target = self._resolve_target(c.file_path, dest_root).parent / c.new_name
             targets_by_source[c.file_path] = target
-            target_counts[target] = target_counts.get(target, 0) + 1
+            key = (target.parent, target.name.casefold())
+            target_counts[key] = target_counts.get(key, 0) + 1
 
         blocked: dict[Path, str] = {}
+        delete_sources = {c.file_path for c in changes if c.change_type == ChangeType.DELETE}
         for c in rename_changes:
             target = targets_by_source[c.file_path]
             if target == c.file_path:
                 continue
-            if target_counts[target] > 1:
+            if target_counts[(target.parent, target.name.casefold())] > 1:
                 blocked[c.file_path] = (
                     f"{c.file_path.name}: Zielname {target.name} ist im Batch mehrfach belegt"
                 )
@@ -341,7 +365,7 @@ class StagingStore:
                 if c.file_path in blocked:
                     continue
                 target = targets_by_source[c.file_path]
-                if target == c.file_path or not target.exists():
+                if target == c.file_path or target in delete_sources or not target.exists():
                     continue
                 occupant_moves = (
                     target in targets_by_source
@@ -427,7 +451,7 @@ class StagingStore:
         return dest_root / rel
 
     def _autosave(self) -> None:
-        if self._sd_root:
+        if self._sd_root and not self._autosave_blocked:
             try:
                 self.save_to_disk(self._sd_root)
             except OSError as e:
@@ -449,6 +473,9 @@ class StagingStore:
     def load_from_disk(self, sd_root: Path) -> bool:
         path = sd_root / PENDING_FILE
         if not path.exists():
+            self._changes.clear()
+            self._sd_root = sd_root
+            self._autosave_blocked = False
             return False
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -456,8 +483,27 @@ class StagingStore:
                 Path(d["file_path"]): PendingChange.from_dict(d)
                 for d in data
             }
+            self._sd_root = sd_root
+            self._autosave_blocked = False
             return bool(self._changes)
-        except Exception:
+        except Exception as exc:
+            self._changes.clear()
+            self._sd_root = sd_root
+            self._autosave_blocked = False
+            if path.exists():
+                backup = path.with_name(path.name + ".corrupt")
+                suffix = 1
+                while backup.exists():
+                    backup = path.with_name(path.name + f".corrupt.{suffix}")
+                    suffix += 1
+                try:
+                    shutil.copy2(path, backup)
+                except OSError:
+                    # Never overwrite the only copy of unreadable/corrupt state.
+                    self._autosave_blocked = True
+                    log.warning("Corrupt pending file backup failed (%s): %s", path, exc)
+                else:
+                    log.warning("Corrupt pending file backed up to %s", backup)
             return False
 
     def delete_disk_file(self) -> None:
