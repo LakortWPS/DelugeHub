@@ -30,6 +30,28 @@ from ..widgets.table_sort import TableSort, original_row_index
 
 log = logging.getLogger(__name__)
 
+
+def unused_sample_deletion_block_reason(index, root_path: Path) -> Optional[str]:
+    """Return a safety block reason if the reference index may be incomplete/stale."""
+    from ..core.xml_parser import validate_xml_text_strict
+    if index.scan_errors:
+        return "A scan reported unreadable XML files."
+    for folder in ("SONGS", "KITS", "SYNTHS"):
+        directory = root_path / folder
+        if not directory.exists():
+            continue
+        for xml_path in directory.rglob("*"):
+            if not xml_path.is_file() or xml_path.suffix.lower() != ".xml":
+                continue
+            try:
+                text = xml_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                return f"Could not re-read {xml_path.name}: {exc}"
+            error = validate_xml_text_strict(text, context=str(xml_path))
+            if error:
+                return f"Malformed XML ({xml_path.name}): {error}"
+    return None
+
 # ── Rename-Schema Schemas ──────────────────────────────────────────────────
 RENAME_SCHEMAS = [
     ("Deluge-Style  (A001, A002 … B001 …)", "deluge"),
@@ -972,6 +994,10 @@ class BatchHubModule(QWidget):
     def _delete_unused_samples(self):
         if not self._index:
             return
+        block_reason = unused_sample_deletion_block_reason(self._index, self._index.root_path)
+        if block_reason:
+            QMessageBox.warning(self, "Löschen abgebrochen", block_reason + " Es wurde nichts gelöscht.")
+            return
         unused = self._index.unused_samples
         if not unused:
             QMessageBox.information(self, "Info", "Keine ungenutzten Samples gefunden.")
@@ -980,22 +1006,23 @@ class BatchHubModule(QWidget):
         total_mb = sum(s.size_mb for s in unused)
         reply = QMessageBox.warning(
             self, "Ungenutzte l\u00f6schen",
-            f"{len(unused)} ungenutzte Samples ({total_mb:.1f} MB) l\u00f6schen?\n\nDiese Aktion kann nicht r\u00fcckg\u00e4ngig gemacht werden!",
+            f"{len(unused)} ungenutzte Samples ({total_mb:.1f} MB) in den Papierkorb verschieben?",
             QMessageBox.Yes | QMessageBox.No
         )
         if reply != QMessageBox.Yes:
             return
 
         def _do_delete(emit_progress):
+            from ..core.history import move_to_trash
             deleted = 0
-            for i, s in enumerate(unused):
+            for i, sample in enumerate(unused):
                 try:
-                    s.file_path.unlink()
+                    move_to_trash(sample.file_path)
                     deleted += 1
                 except Exception as e:
-                    log.warning("L\u00f6schen fehlgeschlagen (%s): %s", s.file_path.name, e)
+                    log.warning("Löschen fehlgeschlagen (%s): %s", sample.file_path.name, e)
                 emit_progress(int((i + 1) / max(len(unused), 1) * 100))
-            return f"\ud83d\uddd1  {deleted} ungenutzte Samples gel\u00f6scht."
+            return f"🗑  {deleted} ungenutzte Samples in den Papierkorb verschoben."
 
         self._progress.setVisible(True)
         self._progress.setValue(0)
