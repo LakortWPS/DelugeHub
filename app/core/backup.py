@@ -6,8 +6,8 @@ import json
 import shutil
 import zipfile
 from datetime import datetime
-from pathlib import Path
-from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
 from typing import Optional
 import logging
 
@@ -93,39 +93,77 @@ def list_zip_contents(zf_path: Path) -> list[str]:
         return []
 
 
+def _validated_member_name(name: str) -> str:
+    """Return a portable relative ZIP path or reject it before any write."""
+    if not name or "\x00" in name or "\\" in name:
+        raise ValueError(f"Unsicherer Pfad im Backup: {name!r}")
+    pure = PurePosixPath(name)
+    if pure.is_absolute() or any(part in ("", ".", "..") for part in pure.parts):
+        raise ValueError(f"Unsicherer Pfad im Backup: {name!r}")
+    # PurePosixPath does not treat Windows drive/UNC paths as absolute.
+    if Path(name).anchor or (len(name) >= 2 and name[1] == ":"):
+        raise ValueError(f"Unsicherer Pfad im Backup: {name!r}")
+    return pure.as_posix()
+
+
+def _restore_target(dest_root: Path, name: str) -> Path:
+    """Resolve a member below dest_root, including protection against symlinks."""
+    root = dest_root.resolve()
+    target = root.joinpath(*PurePosixPath(name).parts)
+    try:
+        target.resolve(strict=False).relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Restore-Ziel verlässt den Zielordner: {name!r}") from exc
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        target.parent.resolve().relative_to(root)
+        target.resolve(strict=False).relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Restore-Ziel verlässt den Zielordner: {name!r}") from exc
+    return target
+
+
 def restore_from_backup(zf_path: Path, dest_root: Path,
                         files: Optional[list[str]] = None,
                         progress_cb=None) -> dict:
     """
     Restore files from a backup ZIP to dest_root.
     files: if None, restore everything; otherwise restore only these paths.
-    Returns {"restored": int, "failed": int}
-    """
-    restored = 0
-    failed = 0
-    try:
-        with zipfile.ZipFile(zf_path, "r") as z:
-            names = [n for n in z.namelist()
-                     if n != BACKUP_META_FILE and not n.endswith("/")]
-            if files is not None:
-                names = [n for n in names if n in files]
+    Returns {"restored": int, "failed": int}.
 
-            total = len(names)
-            for i, name in enumerate(names):
-                try:
-                    target = dest_root / name
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with z.open(name) as src, open(target, "wb") as dst:
-                        dst.write(src.read())
-                    restored += 1
-                except Exception as e:
-                    log.error(f"restore failed for {name}: {e}")
-                    failed += 1
-                if progress_cb:
-                    progress_cb(int((i + 1) / max(total, 1) * 100),
-                                f"Restore: {Path(name).name}")
-    except Exception as e:
-        log.error(f"restore_from_backup error: {e}")
+    Invalid archives and unsafe member paths raise ValueError/zippfile errors
+    instead of being reported as a successful zero-file restore. All member
+    names are validated before the first file is written.
+    """
+    with zipfile.ZipFile(zf_path, "r") as z:
+        names = [n for n in z.namelist()
+                 if n != BACKUP_META_FILE and not n.endswith("/")]
+        if files is not None:
+            selected = set(files)
+            names = [n for n in names if n in selected]
+        # Validate the complete batch first: no partial restore due to a later
+        # malicious or malformed member name.
+        names = [_validated_member_name(name) for name in names]
+        dest_root.mkdir(parents=True, exist_ok=True)
+        targets = [(name, _restore_target(dest_root, name)) for name in names]
+
+        restored = 0
+        failed = 0
+        total = len(targets)
+        for i, (name, target) in enumerate(targets):
+            try:
+                # Recheck after creating earlier entries; a pre-existing
+                # symlink must never redirect a restore outside dest_root.
+                target = _restore_target(dest_root, name)
+                with z.open(name) as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                restored += 1
+            except Exception as e:
+                log.error(f"restore failed for {name}: {e}")
+                failed += 1
+            if progress_cb:
+                progress_cb(int((i + 1) / max(total, 1) * 100),
+                            f"Restore: {Path(name).name}")
     return {"restored": restored, "failed": failed}
 
 
