@@ -59,12 +59,14 @@ def _ignored(rel: str) -> bool:
 
 
 def _matches(rel: str, prefixes) -> bool:
-    return any(rel.startswith(prefix) for prefix in prefixes)
+    rel_key = rel.casefold()
+    return any(rel_key.startswith(prefix.casefold()) for prefix in prefixes)
 
 
 def _file_type(rel: str) -> str:
+    rel_key = rel.casefold()
     for prefix, label in _TYPE_BY_PREFIX:
-        if rel.startswith(prefix):
+        if rel_key.startswith(prefix.casefold()):
             return label
     return ""
 
@@ -124,14 +126,22 @@ def diff_card_against_zip(
     except (OSError, zipfile.BadZipFile):
         return result
 
-    for rel in sorted(set(card_files) | set(zip_infos)):
+    # Deluge cards are normally FAT/exFAT and treat filenames without case
+    # sensitivity. Compare canonicalized paths but retain card spelling.
+    card_by_key = {rel.casefold(): (rel, path) for rel, path in card_files.items()}
+    zip_by_key = {rel.casefold(): (rel, info) for rel, info in zip_infos.items()}
+
+    for key in sorted(set(card_by_key) | set(zip_by_key)):
         if is_cancelled and is_cancelled():
             result.cancelled = True
             result.rows.clear()
             result.unchanged = 0
             return result
-        on_card = rel in card_files
-        in_zip = rel in zip_infos
+        on_card = key in card_by_key
+        in_zip = key in zip_by_key
+        card_rel, card_path = card_by_key.get(key, ("", None))
+        zip_rel, info = zip_by_key.get(key, ("", None))
+        rel = card_rel or zip_rel
         file_type = _file_type(rel)
         if on_card and not in_zip:
             result.rows.append(DiffRow("neu", file_type, rel))
@@ -139,8 +149,6 @@ def diff_card_against_zip(
         if in_zip and not on_card:
             result.rows.append(DiffRow("fehlt", file_type, rel))
             continue
-        card_path = card_files[rel]
-        info = zip_infos[rel]
         try:
             card_size = card_path.stat().st_size
         except OSError:
