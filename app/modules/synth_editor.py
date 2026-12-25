@@ -698,4 +698,71 @@ class SynthEditorModule(QWidget):
         if not synth:
             return
         new_name, ok = QInputDialog.getText(self, "Duplizieren", "Name:", text=f"{synth.name}_copy")
-        if
+        if not ok or not new_name.strip():
+            return
+        new_path = synth.file_path.parent / f"{new_name.strip()}.XML"
+        if new_path.exists():
+            QMessageBox.warning(self, "Fehler", "Datei existiert bereits.")
+            return
+        try:
+            shutil.copy2(str(synth.file_path), str(new_path))
+            self._status.setText(f"✅  Dupliziert → {new_name}")
+            self.request_rescan.emit()
+        except Exception as e:
+            QMessageBox.warning(self, "Fehler", str(e))
+
+    def _delete_selected(self):
+        synth = self._selected_synth()
+        if not synth:
+            return
+        reply = QMessageBox.question(self, "Löschen", f"'{synth.name}' löschen?", QMessageBox.Yes | QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            from ..core.history import move_to_trash, restore_from_trash, Action
+            original_path = synth.file_path
+            state = [move_to_trash(original_path)]
+            self._status.setText(f"🗑  Gelöscht: {synth.name}")
+            self.request_rescan.emit()
+            if self._history:
+                _op = original_path
+                self._history.push(Action(
+                    description=f"Synth gelöscht: {synth.name}",
+                    undo_fn=lambda s=state, op=_op: restore_from_trash(s[0], op),
+                    redo_fn=lambda s=state, op=_op: s.__setitem__(0, move_to_trash(op)),
+                ))
+        except Exception as e:
+            QMessageBox.warning(self, "Fehler", str(e))
+
+    def _export_selected(self):
+        synth = self._selected_synth()
+        if not synth or not self._index:
+            return
+        dest, _ = QFileDialog.getSaveFileName(
+            self, "Synth exportieren", f"{synth.name}.XML", "XML (*.XML *.xml)"
+        )
+        if not dest:
+            return
+        try:
+            shutil.copy2(str(synth.file_path), dest)
+            self._status.setText(f"✅  Exportiert: {Path(dest).name}")
+        except Exception as e:
+            QMessageBox.warning(self, "Fehler", str(e))
+
+    def _import_synth(self):
+        if not self._index:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Synth importieren", "", "XML Files (*.xml *.XML)")
+        if not path:
+            return
+        dest = self._index.root_path / "SYNTHS" / Path(path).name
+        if dest.exists():
+            reply = QMessageBox.question(self, "Überschreiben?", f"'{dest.name}' existiert. Überschreiben?", QMessageBox.Yes | QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
+        try:
+            shutil.copy2(path, str(dest))
+            self._status.setText(f"✅  Importiert: {dest.name}")
+            self.request_rescan.emit()
+        except Exception as e:
+            QMessageBox.warning(self, "Fehler", str(e))
