@@ -3,6 +3,7 @@ DelugeHub — Kit Manager Module
 Browse kits, view pad assignments, re-assign samples, normalize and cap volumes.
 """
 import logging
+import re
 import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -18,13 +19,69 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 
 from ..core.models import SDCardIndex, Kit
+from ..core.sd_scanner import AUDIO_EXTENSIONS
 from ..core.staging import StagingStore, PendingChange, ChangeType
 from ..core.volume_utils import (
     vol_to_display, display_to_vol, vol_to_amp, amp_to_vol,
-    apply_sequential_replacements,
+    replace_default_params_volumes,
 )
+from ..widgets.table_sort import TableSort
 
 log = logging.getLogger(__name__)
+
+_PAD_AUDIO_EXTENSIONS = {".wav", ".aif", ".aiff"}
+
+
+def pad_preview_enabled(path_exists, suffix, available, supports_all_formats) -> bool:
+    """Same play rule as the sample manager: file on disk, player up, format ok."""
+    ext = (suffix or "").lower()
+    if not path_exists or not available:
+        return False
+    if supports_all_formats:
+        return ext in AUDIO_EXTENSIONS
+    return ext == ".wav"
+
+
+class PadGridFrame(QFrame):
+    """4×4 pad grid. Accepts a folder drop, ignores loose files."""
+    folder_dropped = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("Card")
+        self.setAcceptDrops(True)
+
+    def _directory_url(self, event):
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return None
+        urls = mime.urls()
+        if len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+        path = Path(urls[0].toLocalFile())
+        if path.is_dir():
+            return str(path)
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._directory_url(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._directory_url(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        folder = self._directory_url(event)
+        if not folder:
+            event.ignore()
+            return
+        self.folder_dropped.emit(folder)
+        event.acceptProposedAction()
 
 
 class PadWidget(QFrame):
@@ -37,6 +94,7 @@ class PadWidget(QFrame):
         self.setObjectName("Card")
         self.setFixedSize(88, 72)
         self.setCursor(Qt.PointingHandCursor)
+        self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -54,16 +112,39 @@ class PadWidget(QFrame):
         layout.addWidget(num_lbl)
         layout.addWidget(self._name_lbl, 1)
 
-    def set_sample(self, name: str, has_file: bool = True):
+    def set_sample(self, name: str, has_file: bool = True, note: str = ""):
         short = name[:10] + "…" if len(name) > 10 else name
         self._name_lbl.setText(short)
-        self._name_lbl.setToolTip(name)
+        self._name_lbl.setToolTip(f"{name}\n{note}" if note else name)
         if has_file:
             self.setObjectName("CardAccent")
         else:
             self.setObjectName("CardError")
         self.style().unpolish(self)
         self.style().polish(self)
+
+    def _grid_frame(self):
+        parent = self.parent()
+        while parent is not None and not isinstance(parent, PadGridFrame):
+            parent = parent.parent()
+        return parent
+
+    def dragEnterEvent(self, event):
+        frame = self._grid_frame()
+        if frame is not None and frame._directory_url(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        frame = self._grid_frame()
+        if frame is None:
+            event.ignore()
+            return
+        frame.dropEvent(event)
 
     def mousePressEvent(self, event):
         self.clicked.emit(self._pad_number)
@@ -72,6 +153,7 @@ class PadWidget(QFrame):
 
 class KitManagerModule(QWidget):
     request_rescan = Signal()
+    open_path = Signal(str, object)
 
     def __init__(self):
         super().__init__()
@@ -81,6 +163,8 @@ class KitManagerModule(QWidget):
         self._pads: list[PadWidget] = []
         self._history = None
         self._staging: Optional[StagingStore] = None
+        from .sample_manager import AudioPlayer
+        self._player = AudioPlayer()
         self._build_ui()
 
     def _build_ui(self):
@@ -189,6 +273,11 @@ class KitManagerModule(QWidget):
         self._table.setColumnWidth(2, 80)
         self._table.setMinimumWidth(240)
         self._table.itemSelectionChanged.connect(self._on_kit_selected)
+        self._table_sort = TableSort(self._table, {
+            0: "text",
+            1: "number",
+            2: "number",
+        })
         splitter.addWidget(self._table)
 
         # Right panel: pad grid + pad detail
@@ -197,9 +286,9 @@ class KitManagerModule(QWidget):
         right_layout.setContentsMargins(8, 0, 0, 0)
         right_layout.setSpacing(12)
 
-        # Pad grid (4x4 = 16 pads)
-        grid_frame = QFrame()
-        grid_frame.setObjectName("Card")
+        # Pad grid (4x4 = 16 pads). Drops land here, not on the rest of the page.
+        grid_frame = PadGridFrame()
+        grid_frame.folder_dropped.connect(self._on_folder_dropped)
         grid_layout_outer = QVBoxLayout(grid_frame)
         grid_layout_outer.setContentsMargins(12, 12, 12, 12)
 
@@ -238,8 +327,29 @@ class KitManagerModule(QWidget):
         self._reassign_btn.setEnabled(False)
         self._reassign_btn.clicked.connect(self._reassign_pad)
 
+        self._show_sample_btn = QPushButton("Im Sample Manager zeigen")
+        self._show_sample_btn.setObjectName("SecondaryButton")
+        self._show_sample_btn.setEnabled(False)
+        self._show_sample_btn.clicked.connect(self._show_pad_sample)
+
+        self._listen_btn = QPushButton("▶ Anhören")
+        self._listen_btn.setEnabled(False)
+        self._listen_btn.clicked.connect(self._listen_pad)
+
+        self._listen_stop_btn = QPushButton("Stop")
+        self._listen_stop_btn.setObjectName("SecondaryButton")
+        self._listen_stop_btn.clicked.connect(self._player.stop)
+        if not self._player.available:
+            self._listen_btn.setToolTip("sounddevice nicht installiert — pip install sounddevice")
+
+        listen_row = QHBoxLayout()
+        listen_row.addWidget(self._listen_btn)
+        listen_row.addWidget(self._listen_stop_btn)
+
         pd_layout.addWidget(self._pad_info)
         pd_layout.addWidget(self._reassign_btn)
+        pd_layout.addWidget(self._show_sample_btn)
+        pd_layout.addLayout(listen_row)
 
         right_layout.addWidget(self._pad_detail)
         right_layout.addStretch()
@@ -272,6 +382,35 @@ class KitManagerModule(QWidget):
 
     def set_history(self, history):
         self._history = history
+        if hasattr(self, "_pending_panel"):
+            self._pending_panel.set_history(history)
+
+    def _working_xml(self, path: Path) -> tuple[str, str]:
+        """Staged XML body when one is pending, otherwise the file on disk."""
+        from ..core.file_ops import _read_xml
+        if self._staging is not None:
+            peeked = self._staging.peek(path)
+            if peeked is not None:
+                try:
+                    _, enc = _read_xml(path)
+                except Exception:
+                    enc = "utf-8"
+                return peeked, enc
+        return _read_xml(path)
+
+    @staticmethod
+    def _shared_pad_note(refs, pad_index: int) -> str:
+        if pad_index >= len(refs) or refs[pad_index] is None:
+            return ""
+        key = refs[pad_index].path.replace("\\", "/")
+        others = [
+            i + 1
+            for i, ref in enumerate(refs)
+            if ref is not None and i != pad_index and ref.path.replace("\\", "/") == key
+        ]
+        if not others:
+            return ""
+        return "auch Pad " + ", ".join(str(n) for n in others)
 
     def set_staging(self, staging: StagingStore):
         self._staging = staging
@@ -315,6 +454,7 @@ class KitManagerModule(QWidget):
             else:
                 missing_item.setForeground(QColor("#2ECC71"))
             self._table.setItem(row, 2, missing_item)
+        self._table_sort.note_original_order()
 
     def _filter(self):
         text = self._search.text().lower()
@@ -353,7 +493,16 @@ class KitManagerModule(QWidget):
         for i, ref in enumerate(kit.pad_refs[:16]):
             if i < len(self._pads) and ref is not None:
                 name = Path(ref.path.replace("\\", "/")).stem
-                self._pads[i].set_sample(name, ref.exists)
+                note = self._shared_pad_note(kit.pad_refs, i)
+                self._pads[i].set_sample(name, ref.exists, note)
+
+    def _selected_pad_ref(self):
+        if self._selected_pad is None or not self._current_kit:
+            return None
+        refs = self._current_kit.pad_refs
+        if self._selected_pad < len(refs):
+            return refs[self._selected_pad]
+        return None
 
     def _on_pad_click(self, pad_index: int):
         self._selected_pad = pad_index
@@ -361,18 +510,215 @@ class KitManagerModule(QWidget):
             return
 
         refs = self._current_kit.pad_refs
-        if pad_index < len(refs) and refs[pad_index] is not None:
-            ref = refs[pad_index]
+        ref = refs[pad_index] if pad_index < len(refs) else None
+        if ref is not None:
             status = "✅ Vorhanden" if ref.exists else "❌ Fehlt"
+            note = self._shared_pad_note(refs, pad_index)
+            shared = f"\nGeteilt: {note}" if note else ""
             self._pad_info.setText(
                 f"Pad {pad_index + 1}\n"
                 f"Sample: {ref.path.split('/')[-1]}\n"
                 f"Pfad: {ref.path}\n"
                 f"Status: {status}"
+                f"{shared}"
             )
+            exists = bool(ref.abs_path and Path(ref.abs_path).exists())
+            suffix = Path(ref.abs_path).suffix if ref.abs_path else ""
+            self._listen_btn.setEnabled(pad_preview_enabled(
+                exists, suffix, self._player.available, self._player.supports_all_formats,
+            ))
+            self._show_sample_btn.setEnabled(ref.abs_path is not None)
         else:
-            self._pad_info.setText(f"Pad {pad_index + 1}\n(Kein Sample zugewiesen)")
+            self._pad_info.setText(f"Pad {pad_index + 1}\nKein Sample zugewiesen")
+            self._listen_btn.setEnabled(False)
+            self._show_sample_btn.setEnabled(False)
+            self._player.stop()
+
+        if not self._player.available:
+            self._listen_btn.setToolTip("sounddevice nicht installiert — pip install sounddevice")
+        elif (
+            ref is not None and ref.abs_path
+            and not self._player.supports_all_formats
+            and Path(ref.abs_path).suffix.lower() != ".wav"
+        ):
+            self._listen_btn.setToolTip("soundfile nicht installiert — pip install soundfile")
+        else:
+            self._listen_btn.setToolTip("")
         self._reassign_btn.setEnabled(True)
+
+    def _listen_pad(self):
+        ref = self._selected_pad_ref()
+        if ref is None or not ref.abs_path:
+            return
+        self._player.play(Path(ref.abs_path))
+
+    def _show_pad_sample(self):
+        ref = self._selected_pad_ref()
+        if ref is None or ref.abs_path is None or not self._index:
+            self._status.setText("Sample liegt nicht im Index.")
+            return
+        target = Path(ref.abs_path)
+        match = None
+        for sample in self._index.samples:
+            if sample.file_path == target:
+                match = sample
+                break
+            try:
+                if sample.file_path.resolve() == target.resolve():
+                    match = sample
+                    break
+            except OSError:
+                continue
+        if match is None:
+            self._status.setText("Sample liegt nicht im Index.")
+            return
+        self.open_path.emit("sample_manager", match.file_path)
+
+    def _change_for(self, path: Path):
+        if self._staging is None:
+            return None
+        for change in self._staging.get_all():
+            if change.file_path == path:
+                return change
+        return None
+
+    def _on_folder_dropped(self, folder: str):
+        if not self._current_kit or not self._index:
+            self._status.setText("Kein Kit ausgewählt.")
+            return
+        kit = self._current_kit
+        existing = self._change_for(kit.file_path)
+        if existing is not None and existing.change_type in (ChangeType.RENAME, ChangeType.DELETE):
+            self._status.setText(
+                "Zuweisung abgebrochen: für dieses Kit liegt schon eine Umbenennung oder Löschung vor."
+            )
+            return
+
+        from ..core.file_ops import _read_xml, copy_file_to_sd
+        from ..core.xml_parser import (
+            assign_folder_to_pads, natural_sort_key, map_kit_pads_to_samples,
+            _parse_xml_robust_text, validate_xml_text, _first_sample_ref_in,
+        )
+
+        if (
+            existing is not None
+            and existing.change_type == ChangeType.XML_EDIT
+            and existing.new_content is not None
+        ):
+            text = existing.new_content
+            enc = existing.encoding or "utf-8"
+            source_module = existing.source_module
+        else:
+            try:
+                text, enc = _read_xml(kit.file_path)
+            except Exception as e:
+                self._status.setText(f"Kit-XML nicht lesbar: {e}")
+                return
+            source_module = "kit_manager"
+
+        folder_path = Path(folder)
+        try:
+            audio = [
+                path for path in folder_path.iterdir()
+                if path.is_file() and path.suffix.lower() in _PAD_AUDIO_EXTENSIONS
+            ]
+        except OSError as e:
+            self._status.setText(f"Ordner nicht lesbar: {e}")
+            return
+        audio.sort(key=lambda path: natural_sort_key(path.name))
+        extra = audio[16:]
+        audio = audio[:16]
+        if not audio:
+            self._status.setText("Keine WAV/AIF-Dateien im Ordner.")
+            return
+
+        root = self._index.root_path
+        rel_by_path = {}
+        outside = []
+        for path in audio:
+            try:
+                rel_by_path[path] = str(path.relative_to(root)).replace("\\", "/")
+            except ValueError:
+                outside.append(path)
+
+        copied_note = ""
+        if outside:
+            folder_name = folder_path.name or "Import"
+            reply = QMessageBox.question(
+                self,
+                "Samples kopieren",
+                f"Audiodateien jetzt nach SAMPLES/{folder_name}/ kopieren, Kit-XML erst beim Speichern.",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                self._status.setText("Abgebrochen. Nichts kopiert, nichts vorgemerkt.")
+                return
+            skipped = []
+            for path in outside:
+                dest = root / "SAMPLES" / folder_name / path.name
+                if dest.exists():
+                    skipped.append(path.name)
+                    continue
+                if copy_file_to_sd(path, dest):
+                    rel_by_path[path] = str(dest.relative_to(root)).replace("\\", "/")
+                else:
+                    skipped.append(path.name)
+            copied_note = " Kopierte WAVs bleiben liegen, wenn du die Änderung verwirfst."
+            if skipped:
+                copied_note += " Übersprungen: " + ", ".join(skipped) + "."
+
+        pad_rels = [rel_by_path.get(path) for path in audio]
+        while len(pad_rels) < 16:
+            pad_rels.append(None)
+
+        parsed = _parse_xml_robust_text(text, context=str(kit.file_path))
+        notes = []
+        if parsed is not None:
+            sounds = parsed.findall(".//sound") or parsed.findall(".//kitRow")
+            for index, rel in enumerate(pad_rels):
+                if not rel:
+                    continue
+                if index >= len(sounds):
+                    notes.append(f"Pad {index + 1} ohne <sound>")
+                    continue
+                has_sample = _first_sample_ref_in(sounds[index], root) is not None
+                has_osc = sounds[index].find(".//osc1") is not None
+                if not has_sample and not has_osc:
+                    notes.append(f"Pad {index + 1} ohne <osc1>")
+
+        new_text = assign_folder_to_pads(text, pad_rels)
+        if new_text == text:
+            detail = (", ".join(notes) + ".") if notes else ""
+            self._status.setText(("Keine Pad-Zuweisung möglich. " + detail).strip() + copied_note)
+            return
+        error = validate_xml_text(new_text, context=str(kit.file_path))
+        if error is not None:
+            self._status.setText(f"Zuweisung abgebrochen: XML wäre ungültig ({error})." + copied_note)
+            return
+        if self._staging is None:
+            self._status.setText("Kein Zwischenspeicher — nichts vorgemerkt." + copied_note)
+            return
+
+        self._staging.add(PendingChange(
+            change_type=ChangeType.XML_EDIT,
+            file_path=kit.file_path,
+            source_module=source_module,
+            new_content=new_text,
+            encoding=enc,
+        ))
+        refreshed = _parse_xml_robust_text(new_text, context=str(kit.file_path))
+        if refreshed is not None:
+            kit.pad_refs = map_kit_pads_to_samples(refreshed, root)
+            self._show_kit_pads(kit)
+            if self._selected_pad is not None:
+                self._on_pad_click(self._selected_pad)
+        self._pending_panel.refresh()
+
+        extra_note = " Nur 16 Pads, Rest ignoriert." if extra else ""
+        skip_note = (" " + ", ".join(notes) + ".") if notes else ""
+        self._status.setText(
+            "Vorgemerkt, noch nicht auf der Karte." + extra_note + skip_note + copied_note
+        )
 
     def _reassign_pad(self):
         if self._selected_pad is None or not self._current_kit or not self._index:
@@ -396,20 +742,35 @@ class KitManagerModule(QWidget):
         kit = self._current_kit
         refs = kit.pad_refs
         if self._selected_pad < len(refs) and refs[self._selected_pad] is not None:
-            old_rel = refs[self._selected_pad].path
             from ..core.file_ops import compute_xml_path_update_at, _write_xml
+            from ..core.xml_parser import _parse_xml_robust_text, map_kit_pads_to_samples
 
-            # Two pads can reference the exact same sample. A plain
-            # whole-file replace would repoint every pad using old_rel,
-            # not just this one - so find which occurrence (in document
-            # order) belongs to *this* pad by counting identical
-            # references on earlier pads.
+            # Edit the staged body when one exists, and count occurrences in
+            # that same text. The scanned pad_refs still describe the last
+            # disk scan, so a second reassign would otherwise aim at an
+            # index the staged file no longer has.
+            working, _ = self._working_xml(kit.file_path)
+            live_refs = refs
+            parsed = _parse_xml_robust_text(working, context=str(kit.file_path))
+            if parsed is not None:
+                live_refs = map_kit_pads_to_samples(parsed, self._index.root_path)
+            if (
+                self._selected_pad >= len(live_refs)
+                or live_refs[self._selected_pad] is None
+            ):
+                self._status.setText("ℹ  Pfad konnte nicht im XML gefunden werden.")
+                return
+
+            old_rel = live_refs[self._selected_pad].path
             old_rel_fwd = old_rel.replace("\\", "/")
             occurrence_index = sum(
-                1 for r in refs[:self._selected_pad]
+                1 for r in live_refs[:self._selected_pad]
                 if r is not None and r.path.replace("\\", "/") == old_rel_fwd
             )
-            result = compute_xml_path_update_at(kit.file_path, old_rel, new_rel, occurrence_index)
+            result = compute_xml_path_update_at(
+                kit.file_path, old_rel, new_rel, occurrence_index,
+                source_text=working,
+            )
             if result is None:
                 self._status.setText("ℹ  Pfad konnte nicht im XML gefunden werden.")
                 return
@@ -533,10 +894,11 @@ class KitManagerModule(QWidget):
         if reply != QMessageBox.Yes:
             return
 
-        from ..core.xml_parser import _parse_xml_robust
-        from ..core.file_ops import _read_xml, _write_xml
+        from ..core.xml_parser import _parse_xml_robust_text
+        from ..core.file_ops import _write_xml
 
-        root = _parse_xml_robust(kit.file_path)
+        text, enc = self._working_xml(kit.file_path)
+        root = _parse_xml_robust_text(text, context=str(kit.file_path))
         if root is None:
             QMessageBox.warning(self, "Fehler", "Kit-XML konnte nicht geparst werden.")
             return
@@ -546,8 +908,9 @@ class KitManagerModule(QWidget):
             QMessageBox.warning(self, "Fehler", "Keine <soundSources> in diesem Kit gefunden.")
             return
 
+        sounds = list(sound_sources.findall("sound"))
         pads = []
-        for sound in sound_sources.findall("sound"):
+        for sound_index, sound in enumerate(sounds):
             osc1 = sound.find("osc1")
             if osc1 is None:
                 continue
@@ -587,6 +950,7 @@ class KitManagerModule(QWidget):
                 "vol_format": vol_format,
                 "rms": None,
                 "new_vol": None,
+                "sound_index": sound_index,
             })
 
         if not pads:
@@ -644,26 +1008,25 @@ class KitManagerModule(QWidget):
             pad["new_vol"] = amp_to_vol(new_amp)
 
         import re
-        text, enc = _read_xml(kit.file_path)
-
         sources_match = re.search(r'<soundSources>(.*?)</soundSources>', text, re.DOTALL)
         if not sources_match:
             QMessageBox.warning(self, "Fehler", "<soundSources>-Block nicht im XML gefunden.")
             return
 
         sources_block = sources_match.group(1)
-        replacements = []
+        updates: list = [None] * len(sounds)
         for pad in valid_pads:
             if not (pad["new_vol"] and pad["new_vol"] != pad["current_vol"]):
                 continue
             if pad["vol_format"] == "attr":
-                replacements.append((f'volume="{pad["current_vol"]}"', f'volume="{pad["new_vol"]}"'))
+                pair = (f'volume="{pad["current_vol"]}"', f'volume="{pad["new_vol"]}"')
             else:
-                replacements.append((
+                pair = (
                     f'<volume>{pad["current_vol"]}</volume>',
                     f'<volume>{pad["new_vol"]}</volume>',
-                ))
-        sources_block, changed = apply_sequential_replacements(sources_block, replacements)
+                )
+            updates[pad["sound_index"]] = pair
+        sources_block, changed = replace_default_params_volumes(sources_block, updates)
 
         if changed == 0:
             self._status.setText("ℹ  Keine Änderungen nötig — alle Pads bereits auf gleicher Lautstärke.")
@@ -726,10 +1089,11 @@ class KitManagerModule(QWidget):
         if not ok:
             return
 
-        from ..core.xml_parser import _parse_xml_robust
-        from ..core.file_ops import _read_xml, _write_xml
+        from ..core.xml_parser import _parse_xml_robust_text
+        from ..core.file_ops import _write_xml
 
-        root = _parse_xml_robust(kit.file_path)
+        text, enc = self._working_xml(kit.file_path)
+        root = _parse_xml_robust_text(text, context=str(kit.file_path))
         if root is None:
             QMessageBox.warning(self, "Fehler", "Kit-XML konnte nicht geparst werden.")
             return
@@ -759,7 +1123,6 @@ class KitManagerModule(QWidget):
             return
 
         new_hex = display_to_vol(threshold)
-        text, enc = _read_xml(kit.file_path)
 
         sources_pos = text.find('<soundSources>')
         pre_block  = text[:sources_pos] if sources_pos >= 0 else text
@@ -811,10 +1174,11 @@ class KitManagerModule(QWidget):
             return
 
         import re
-        from ..core.xml_parser import _parse_xml_robust
-        from ..core.file_ops import _read_xml, _write_xml
+        from ..core.xml_parser import _parse_xml_robust_text
+        from ..core.file_ops import _write_xml
 
-        root = _parse_xml_robust(kit.file_path)
+        text, enc = self._working_xml(kit.file_path)
+        root = _parse_xml_robust_text(text, context=str(kit.file_path))
         if root is None:
             QMessageBox.warning(self, "Fehler", "Kit-XML konnte nicht geparst werden.")
             return
@@ -824,10 +1188,11 @@ class KitManagerModule(QWidget):
             self._status.setText("ℹ  Keine <soundSources> in diesem Kit gefunden.")
             return
 
-        caps = []
+        updates = []
         for sound in sound_sources.findall("sound"):
             dp = sound.find("defaultParams")
             if dp is None:
+                updates.append(None)
                 continue
             vol_str = dp.get("volume", "").strip()
             vol_format = "attr"
@@ -837,15 +1202,19 @@ class KitManagerModule(QWidget):
                     vol_str = (vol_elem.text or "").strip()
                     vol_format = "elem"
             if vol_str and vol_to_display(vol_str) > threshold:
-                caps.append((vol_str, display_to_vol(threshold), vol_format))
+                new_hex = display_to_vol(threshold)
+                if vol_format == "attr":
+                    updates.append((f'volume="{vol_str}"', f'volume="{new_hex}"'))
+                else:
+                    updates.append((f'<volume>{vol_str}</volume>', f'<volume>{new_hex}</volume>'))
+            else:
+                updates.append(None)
 
-        if not caps:
+        if not any(updates):
             self._status.setText(
                 f"ℹ  Alle Pad-Volumes bereits ≤ {threshold}/50 — kein Cap nötig."
             )
             return
-
-        text, enc = _read_xml(kit.file_path)
 
         sources_match = re.search(r'<soundSources>(.*?)</soundSources>', text, re.DOTALL)
         if not sources_match:
@@ -853,13 +1222,7 @@ class KitManagerModule(QWidget):
             return
 
         sources_block = sources_match.group(1)
-        replacements = []
-        for current_hex, new_hex, fmt in caps:
-            if fmt == "attr":
-                replacements.append((f'volume="{current_hex}"', f'volume="{new_hex}"'))
-            else:
-                replacements.append((f'<volume>{current_hex}</volume>', f'<volume>{new_hex}</volume>'))
-        sources_block, changed = apply_sequential_replacements(sources_block, replacements)
+        sources_block, changed = replace_default_params_volumes(sources_block, updates)
 
         if changed == 0:
             self._status.setText("ℹ  Keine Änderungen vorgenommen.")

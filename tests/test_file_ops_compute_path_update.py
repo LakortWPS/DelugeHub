@@ -98,6 +98,23 @@ def test_update_xml_path_writes_same_content_as_compute(tmp_path):
     assert f.read_text(encoding=enc) == expected_text
 
 
+def test_whole_file_replace_does_not_touch_a_longer_filename(tmp_path):
+    f = tmp_path / "kit.XML"
+    original = (
+        '<sound><osc1 fileName="SAMPLES/KICK/kick.wav2"></osc1></sound>'
+        '<sound><osc1 fileName="SAMPLES/KICK/kick.wav"></osc1></sound>'
+    )
+    f.write_text(original, encoding="utf-8")
+
+    result = compute_xml_path_update(f, "SAMPLES/KICK/kick.wav", "SAMPLES/SNARE/snare.wav")
+
+    assert result is not None
+    new_text, _enc = result
+    assert 'fileName="SAMPLES/KICK/kick.wav2"' in new_text
+    assert 'fileName="SAMPLES/SNARE/snare.wav"' in new_text
+    assert "kick.wav\"" not in new_text.replace("kick.wav2", "")
+
+
 def test_update_xml_path_returns_false_when_no_match(tmp_path):
     f = tmp_path / "kit.XML"
     original = '<sound><osc1 fileName="SAMPLES/SNARE/x.wav"></osc1></sound>'
@@ -106,3 +123,12 @@ def test_update_xml_path_returns_false_when_no_match(tmp_path):
     changed = update_xml_path(f, "SAMPLES/KICK/old.wav", "SAMPLES/KICK/new.wav")
     assert changed is False
     assert f.read_text(encoding="utf-8") == original
+
+
+def test_bounded_replace_keeps_longer_token_with_same_prefix():
+    """SAMPLES/a.wav must not rewrite SAMPLES/a.wav.bak (no second boundary logic)."""
+    text = '<osc1 fileName="SAMPLES/a.wav"></osc1>SAMPLES/a.wav.bak'
+    new = file_ops.replace_bounded_sample_path(text, "SAMPLES/a.wav", "SAMPLES/b.wav")
+    assert 'fileName="SAMPLES/b.wav"' in new
+    assert "SAMPLES/a.wav.bak" in new
+    assert "SAMPLES/b.wav.bak" not in new
