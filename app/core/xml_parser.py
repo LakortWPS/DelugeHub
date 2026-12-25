@@ -157,6 +157,20 @@ def validate_xml_text(text: str, context: str = "<string>") -> Optional[str]:
     return None
 
 
+def validate_xml_text_strict(text: str, context: str = "<string>") -> Optional[str]:
+    """Validate Deluge XML without lxml recovery (but retain known firmware quirks)."""
+    cleaned = _INVALID_XML_RE.sub("", text)
+    cleaned = _BARE_AMP_RE.sub("&amp;", cleaned)
+    body = re.sub(r"<\?xml[^?]*\?>\s*", "", cleaned, count=1)
+    try:
+        root = ET.fromstring(f"<_deluge_root_>{body}</_deluge_root_>")
+    except ET.ParseError as exc:
+        return f"{context}: {exc}"
+    if not list(root):
+        return f"{context}: no Deluge XML elements"
+    return None
+
+
 _FW_RE = re.compile(
     r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([A-Za-z]+)(?:\d+)?)?$",
     re.IGNORECASE,
