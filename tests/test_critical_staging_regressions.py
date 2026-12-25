@@ -121,7 +121,78 @@ def test_unused_delete_rechecks_malformed_or_unreadable_xml(tmp_path, monkeypatc
     monkeypatch.setattr(Path,'read_text',fail_xml)
     assert blocker(index,root) and xml.exists()
 
-def test_unused_delete_blocked_by_scan_errors(tmp_path):
+def test_unused_delete_blocked_by_scan_errors():
     from types import SimpleNamespace
-    root=tmp_path/'SD'; root.mkdir()
+    root=Path('.')
     assert _unused_delete_blocker()(SimpleNamespace(scan_errors=['bad']),root)
+
+
+def test_xml_edit_and_rename_combine_in_either_order(tmp_path):
+    for rename_first in (True, False):
+        root = tmp_path / str(rename_first); root.mkdir()
+        path = root / 'song.XML'; path.write_text('<song>old</song>')
+        store = staging.StagingStore()
+        rename = _change(staging.ChangeType.RENAME, path, new_name='renamed.XML')
+        edit = _change(staging.ChangeType.XML_EDIT, path, new_content='<song>new</song>')
+        for change in ((rename, edit) if rename_first else (edit, rename)):
+            store.add(change)
+        assert store.count() == 1
+        result = store.apply_all()
+        assert result.failed == 0
+        assert (root / 'renamed.XML').read_text() == '<song>new</song>'
+        assert not path.exists()
+
+
+def test_export_does_not_claim_pending_delete_was_applied(tmp_path):
+    root = tmp_path / 'source'; dest = tmp_path / 'dest'
+    root.mkdir(); dest.mkdir()
+    source = root / 'gone.wav'; source.write_text('keep')
+    store = staging.StagingStore(); store.set_sd_root(root)
+    store.add(_change(staging.ChangeType.DELETE, source))
+    report = store.apply_all(dest)
+    assert report.success == 0 and report.failed == 1
+    assert source.exists() and store.count() == 1
+
+
+def test_autosave_serializes_latest_state_once_per_add(tmp_path, monkeypatch):
+    root = tmp_path / 'card'; root.mkdir()
+    store = staging.StagingStore(); store.set_sd_root(root)
+    calls = []
+    original = store.save_to_disk
+    def counted(path):
+        calls.append(path)
+        return original(path)
+    monkeypatch.setattr(store, 'save_to_disk', counted)
+    store.add(_change(staging.ChangeType.DELETE, root / 'a'))
+    store.add(_change(staging.ChangeType.DELETE, root / 'b'))
+    assert len(calls) == 2
+    data = (root / staging.PENDING_FILE).read_text()
+    assert 'a' in data and 'b' in data
+
+
+def test_pending_rename_replacement_preserves_staged_xml(tmp_path):
+    root = tmp_path / 'replace'; root.mkdir()
+    path = root / 'song.XML'; path.write_text('<song>old</song>')
+    store = staging.StagingStore()
+    store.add(_change(staging.ChangeType.RENAME, path, new_name='first.XML'))
+    store.add(_change(staging.ChangeType.RENAME, path, new_name='second.XML', new_content='<song>edit</song>'))
+    store.add(_change(staging.ChangeType.RENAME, path, new_name='final.XML'))
+    result = store.apply_all()
+    assert result.failed == 0
+    assert (root / 'final.XML').read_text() == '<song>edit</song>'
+    assert not (root / 'first.XML').exists() and not (root / 'second.XML').exists()
+
+
+def test_add_many_persists_batch_once_with_all_pending_items(tmp_path, monkeypatch):
+    root = tmp_path / 'batch'; root.mkdir()
+    store = staging.StagingStore(); store.set_sd_root(root)
+    calls = []
+    original = store.save_to_disk
+    def counted(path):
+        calls.append(path)
+        original(path)
+    monkeypatch.setattr(store, 'save_to_disk', counted)
+    store.add_many([_change(staging.ChangeType.DELETE, root / f'{n}.wav') for n in range(50)])
+    assert len(calls) == 1
+    restored = staging.StagingStore()
+    assert restored.load_from_disk(root) is True and restored.count() == 50

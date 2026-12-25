@@ -212,8 +212,28 @@ class StagingStore:
         self._sd_root = sd_root
 
     def add(self, change: PendingChange) -> None:
-        self._changes[change.file_path] = change
+        self._merge_change(change)
         self._autosave()
+
+    def add_many(self, changes) -> None:
+        """Stage a batch with one durable autosave rather than one per item."""
+        for change in changes:
+            self._merge_change(change)
+        self._autosave()
+
+    def _merge_change(self, change: PendingChange) -> None:
+        existing = self._changes.get(change.file_path)
+        if existing is not None and change.change_type == ChangeType.XML_EDIT and existing.change_type == ChangeType.RENAME:
+            # Keep one combined operation; the rename apply path writes its
+            # staged XML body before moving the file.
+            change.change_type = ChangeType.RENAME
+            change.new_name = existing.new_name
+        elif existing is not None and change.change_type == ChangeType.RENAME and existing.change_type in (ChangeType.XML_EDIT, ChangeType.RENAME):
+            # Preserve the edit through rename-then-rename replacement.
+            if change.new_content is None:
+                change.new_content = existing.new_content
+                change.encoding = existing.encoding
+        self._changes[change.file_path] = change
 
     def remove(self, file_path: Path) -> None:
         self._changes.pop(file_path, None)
@@ -241,7 +261,7 @@ class StagingStore:
     def peek(self, file_path: Path) -> Optional[str]:
         """Staged XML body for file_path, if an XML_EDIT is pending."""
         change = self._changes.get(file_path)
-        if change is None or change.change_type != ChangeType.XML_EDIT:
+        if change is None or change.change_type == ChangeType.DELETE:
             return None
         return change.new_content
 
@@ -292,7 +312,11 @@ class StagingStore:
                     if dest_root:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(str(c.file_path), str(new_path))
+                        if c.new_content is not None:
+                            _write_xml(new_path, c.new_content, c.encoding)
                     elif target == new_path and target.name.casefold() == new_path.name.casefold() and target.name != new_path.name:
+                        if c.new_content is not None:
+                            _write_xml(target, c.new_content, c.encoding)
                         temp = target.with_name(target.name + ".delugyhub-rename-tmp")
                         target.rename(temp)
                         try:
@@ -301,9 +325,13 @@ class StagingStore:
                             temp.rename(target)
                             raise
                     else:
+                        if c.new_content is not None:
+                            _write_xml(target, c.new_content, c.encoding)
                         target.rename(new_path)
                 elif c.change_type == ChangeType.DELETE:
-                    if not dest_root and c.file_path.exists():
+                    if dest_root is not None:
+                        raise ValueError("Löschungen werden beim Export in einen anderen Ordner nicht ausgeführt")
+                    if c.file_path.exists():
                         trash_path = move_to_trash(c.file_path)
                         report.trashed.append((c.file_path, trash_path))
                 applied_paths.append(c.file_path)
