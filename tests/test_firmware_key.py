@@ -74,3 +74,14 @@ def test_parse_song_keeps_attribute_firmware(tmp_path):
     assert song is not None
     assert song.firmware_version == "4.2.0"
     assert song.earliest_compatible == "4.1.0"
+
+
+def test_parse_song_counts_mixed_instrument_and_audio_tracks(tmp_path):
+    path = tmp_path / "MIXED.XML"
+    path.write_text(
+        "<song><instrumentTrack/><instrumentTrack/><audioTrack/></song>",
+        encoding="utf-8",
+    )
+    song = parse_song(path, tmp_path)
+    assert song is not None
+    assert song.track_count == 3

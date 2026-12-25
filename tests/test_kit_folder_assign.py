@@ -57,3 +57,29 @@ def test_assigning_one_kick_pad_leaves_the_other_kick(tmp_path):
 def test_natural_sort_puts_pad2_before_pad10():
     names = ["pad10.wav", "pad2.wav", "pad1.wav"]
     assert sorted(names, key=natural_sort_key) == ["pad1.wav", "pad2.wav", "pad10.wav"]
+
+
+def test_assignment_targets_one_xml_escaped_shared_sample_path():
+    xml = (
+        '<kit><soundSources>'
+        '<sound><osc1 fileName="SAMPLES/A&amp;B/kick.wav"/></sound>'
+        '<sound><osc1 fileName="SAMPLES/A&amp;B/kick.wav"/></sound>'
+        '</soundSources></kit>'
+    )
+
+    changed = assign_folder_to_pads(xml, ["SAMPLES/SNARE/snare.wav", None])
+    root = xml_parser._parse_xml_robust_text(changed)
+    refs = map_kit_pads_to_samples(root, Path("/nonexistent-card"))
+
+    assert refs[0].path == "SAMPLES/SNARE/snare.wav"
+    assert refs[1].path == "SAMPLES/A&B/kick.wav"
+    assert changed.count("SAMPLES/SNARE/snare.wav") == 1
+    assert changed.count("SAMPLES/A&amp;B/kick.wav") == 1
+
+
+def test_assignment_escapes_new_path_on_existing_filename():
+    xml = '<kit><soundSources><sound><osc1 fileName="SAMPLES/old.wav"/></sound></soundSources></kit>'
+
+    changed = assign_folder_to_pads(xml, ["SAMPLES/A&B/new.wav"])
+    assert 'fileName="SAMPLES/A&amp;B/new.wav"' in changed
+    assert validate_xml_text(changed) is None
