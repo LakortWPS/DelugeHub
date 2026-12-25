@@ -110,6 +110,23 @@ class MainWindow(QMainWindow):
         if sd_path and self._settings.get("auto_scan", False):
             self._start_scan(sd_path)
 
+
+    def closeEvent(self, event):
+        """Cancel and reap background workers before Qt destroys their owners."""
+        worker = self._scan_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait()
+        for module in self._modules.values():
+            shutdown = getattr(module, "shutdown", None)
+            if shutdown is not None:
+                shutdown()
+            pack_worker = getattr(module, "_pack_worker", None)
+            if pack_worker is not None and pack_worker.isRunning():
+                pack_worker.cancel()
+                pack_worker.wait()
+        super().closeEvent(event)
+
     # ── Settings persistence ───────────────────────────────────────────────
     def _settings_path(self) -> Path:
         return Path.home() / ".delugyhub" / "settings.json"
@@ -426,6 +443,7 @@ class MainWindow(QMainWindow):
 
         # Backup & Sync
         backup = reg("backup_sync", BackupSyncModule())
+        backup.request_rescan.connect(self._trigger_scan)
         if self._settings.get("sd_path"):
             backup.set_sd_root(self._settings["sd_path"])
 
@@ -545,7 +563,7 @@ class MainWindow(QMainWindow):
 
         if self._scan_worker and self._scan_worker.isRunning():
             self._scan_worker.cancel()
-            self._scan_worker.wait(3000)  # max 3 s warten, dann einfach überschreiben
+            self._scan_worker.wait()
 
         self._page_before_scan = self._current_page
         from .core.file_ops import invalidate_xml_cache
