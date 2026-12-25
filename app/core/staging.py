@@ -6,6 +6,7 @@ und schreibt sie erst auf expliziten Nutzerbefehl auf Disk.
 from __future__ import annotations
 import json
 import logging
+import ntpath
 import shutil
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
@@ -14,6 +15,17 @@ from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger(__name__)
+
+
+def validate_rename_name(name: Optional[str]) -> str:
+    """Return a safe pure filename or raise ValueError."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Der neue Name darf nicht leer sein")
+    if name != name.strip() or "/" in name or "\\" in name or ".." in name:
+        raise ValueError("Der neue Name muss ein einfacher Dateiname sein")
+    if Path(name).is_absolute() or ntpath.isabs(name) or ntpath.splitdrive(name)[0]:
+        raise ValueError("Absolute und laufwerksbezogene Namen sind nicht erlaubt")
+    return name
 
 
 class ChangeType(str, Enum):
@@ -25,15 +37,12 @@ class ChangeType(str, Enum):
 @dataclass
 class PendingChange:
     change_type:   ChangeType
-    file_path:     Path          # absoluter Original-Pfad
-    source_module: str           # "song_manager" | "kit_manager" | ...
+    file_path:     Path
+    source_module: str
     timestamp:     str = field(default_factory=lambda: datetime.now().isoformat())
-    # xml_edit
     new_content:   Optional[str] = None
     encoding:      str = "utf-8"
-    # rename
-    new_name:      Optional[str] = None   # nur Dateiname, kein Pfad
-    # delete: kein extra Feld noetig
+    new_name:      Optional[str] = None
 
     @property
     def display_name(self) -> str:
@@ -60,14 +69,12 @@ class PendingChange:
 
 @dataclass
 class ApplyReport:
-    """Outcome of StagingStore.apply_*. failures stay pending."""
     success: int = 0
     failed: int = 0
     trashed: list[tuple[Path, Path]] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
     def __iter__(self):
-        """Retain the historical ``success, failed = apply_*()`` interface."""
         yield self.success
         yield self.failed
 
@@ -76,22 +83,6 @@ def plan_global_replace(
     xml_files: list[Path], find_text: str, replace_text: str,
     source_module: str = "batch_hub",
 ) -> list[PendingChange]:
-    """
-    Build a list of XML_EDIT PendingChanges for a global find/replace across
-    xml_files, without writing anything to disk.
-
-    Mirrors the slash-normalization of file_ops.update_xml_path (handles
-    both '/' and '\\' path separators), but - unlike update_xml_path -
-    does NOT touch the filesystem directly. The caller is expected to push
-    the returned changes into a StagingStore so the user can review the
-    affected files (and undo) before they are written, instead of every
-    matching XML across SONGS/KITS/SYNTHS being overwritten immediately.
-
-    Files that fail to read, or in which neither replacement produces a
-    change, are skipped (not included in the result). A file whose result
-    does not pass the strict parser (no lxml recovery) is also skipped —
-    rather than staging a body the Deluge could not load — and logged.
-    """
     from .file_ops import _read_xml
     from .xml_parser import validate_xml_text_strict
 
@@ -106,12 +97,9 @@ def plan_global_replace(
             text, enc = _read_xml(xml_file)
         except Exception:
             continue
-
         new_text = text.replace(find_fwd, replace_fwd).replace(find_bwd, replace_bwd)
-
         if new_text == text:
             continue
-
         error = validate_xml_text_strict(new_text, context=str(xml_file))
         if error is not None:
             log.warning(
@@ -119,7 +107,6 @@ def plan_global_replace(
                 "gueltiges XML mehr (%s)", xml_file.name, error,
             )
             continue
-
         changes.append(PendingChange(
             change_type=ChangeType.XML_EDIT,
             file_path=xml_file,
@@ -127,18 +114,12 @@ def plan_global_replace(
             new_content=new_text,
             encoding=enc,
         ))
-
     return changes
 
 
 def global_replace_rejections(
     xml_files: list[Path], find_text: str, replace_text: str,
 ) -> list[tuple[Path, str]]:
-    """
-    Files whose global replace would change the text but fail the strict
-    parser. Same slash rules as plan_global_replace. Used to list the skip
-    reason before the user confirms.
-    """
     from .file_ops import _read_xml
     from .xml_parser import validate_xml_text_strict
 
@@ -163,37 +144,21 @@ def global_replace_rejections(
 
 
 def preview_global_replace(xml_files: list[Path], find_text: str) -> list[tuple[Path, int]]:
-    """
-    Compute, for each file in xml_files, how many times find_text would be
-    replaced by plan_global_replace — without writing anything to disk and
-    without building the (potentially large) PendingChange.new_content.
-
-    Used to show the user a preview ("these N files will be changed, with
-    this many replacements each") before staging/writing the global replace.
-
-    Uses the same '/' / '\\' normalization as plan_global_replace. Files
-    that fail to read, or that contain no match, are omitted from the
-    result. Order matches xml_files.
-    """
     from .file_ops import _read_xml
 
     find_fwd = find_text.replace("\\", "/")
     find_bwd = find_text.replace("/", "\\")
-
     results: list[tuple[Path, int]] = []
     for xml_file in xml_files:
         try:
             text, _enc = _read_xml(xml_file)
         except Exception:
             continue
-
         count = text.count(find_fwd)
         if find_bwd != find_fwd:
             count += text.count(find_bwd)
-
         if count > 0:
             results.append((xml_file, count))
-
     return results
 
 
@@ -201,10 +166,8 @@ PENDING_FILE = ".delugyhub_pending.json"
 
 
 class StagingStore:
-    """Singleton-aehnlicher Store; eine Instanz pro App."""
-
     def __init__(self):
-        self._changes: dict[Path, PendingChange] = {}   # file_path -> change
+        self._changes: dict[Path, PendingChange] = {}
         self._sd_root: Optional[Path] = None
         self._autosave_blocked = False
 
@@ -239,7 +202,6 @@ class StagingStore:
         return len(self._changes)
 
     def peek(self, file_path: Path) -> Optional[str]:
-        """Staged XML body for file_path, if an XML_EDIT is pending."""
         change = self._changes.get(file_path)
         if change is None or change.change_type != ChangeType.XML_EDIT:
             return None
@@ -249,8 +211,7 @@ class StagingStore:
         return self._apply(list(self._changes.values()), dest_root)
 
     def apply_for_module(self, source_module: str, dest_root: Optional[Path] = None) -> ApplyReport:
-        changes = self.get_for_module(source_module)
-        return self._apply(changes, dest_root)
+        return self._apply(self.get_for_module(source_module), dest_root)
 
     def _apply(self, changes: list[PendingChange], dest_root: Optional[Path]) -> ApplyReport:
         from .file_ops import _write_xml
@@ -266,8 +227,6 @@ class StagingStore:
             if not any(reason == existing for existing in report.failures):
                 report.failed += 1
                 report.failures.append(reason)
-        # XML edits first, deletes before renames so a scheduled deletion can
-        # vacate a rename target. Keep all rejected operations pending.
         ordered = ([c for c in changes if c.change_type == ChangeType.XML_EDIT]
                    + [c for c in changes if c.change_type == ChangeType.DELETE]
                    + renames)
@@ -285,8 +244,6 @@ class StagingStore:
                     new_path = targets[c.file_path]
                     if c.file_path in delete_sources:
                         raise ValueError("Pfad ist zugleich zum Löschen vorgemerkt")
-                    # Recheck after deletes: a target scheduled for deletion may
-                    # still exist when trashing failed; never rely on OS rename semantics.
                     if new_path != target and new_path.exists():
                         raise FileExistsError(f"Zieldatei existiert weiterhin: {new_path.name}")
                     if dest_root:
@@ -320,31 +277,28 @@ class StagingStore:
     def _blocked_rename_sources(
         self, changes: list[PendingChange], dest_root: Optional[Path]
     ) -> tuple[dict[Path, str], dict[Path, Path]]:
-        """
-        Refuse RENAME changes that would overwrite a file which is not itself
-        moving out of the way in this batch.
-
-        A chain A→B, B→C is allowed: B leaves before A arrives. A swap
-        A→B, B→A is refused, as are two sources that share one target name
-        and a target that already exists and is not part of the batch.
-
-        Returns (blocked source → reason, source → target path).
-        """
         rename_changes = [c for c in changes if c.change_type == ChangeType.RENAME]
         targets_by_source: dict[Path, Path] = {}
         if not rename_changes:
             return {}, targets_by_source
 
         target_counts: dict[tuple[Path, str], int] = {}
+        blocked: dict[Path, str] = {}
         for c in rename_changes:
-            target = self._resolve_target(c.file_path, dest_root).parent / c.new_name
+            try:
+                safe_name = validate_rename_name(c.new_name)
+            except ValueError as exc:
+                blocked[c.file_path] = f"{c.file_path.name}: {exc}"
+                continue
+            target = self._resolve_target(c.file_path, dest_root).parent / safe_name
             targets_by_source[c.file_path] = target
             key = (target.parent, target.name.casefold())
             target_counts[key] = target_counts.get(key, 0) + 1
 
-        blocked: dict[Path, str] = {}
         delete_sources = {c.file_path for c in changes if c.change_type == ChangeType.DELETE}
         for c in rename_changes:
+            if c.file_path in blocked:
+                continue
             target = targets_by_source[c.file_path]
             if target == c.file_path:
                 continue
@@ -386,7 +340,6 @@ class StagingStore:
     def _rename_cycles(
         targets_by_source: dict[Path, Path], blocked: dict[Path, str]
     ) -> set[Path]:
-        """Sources that lie on a cycle of in-batch renames (A→B→A)."""
         cyclic: set[Path] = set()
         for start in targets_by_source:
             if start in blocked or start in cyclic:
@@ -410,10 +363,6 @@ class StagingStore:
         targets_by_source: dict[Path, Path],
         blocked: dict[Path, str],
     ) -> list[PendingChange]:
-        """
-        Rename the file that currently occupies a target name before the
-        change that wants that name. Cycles are already in `blocked`.
-        """
         remaining = [
             c for c in changes
             if c.change_type == ChangeType.RENAME and c.file_path not in blocked
@@ -462,9 +411,7 @@ class StagingStore:
         target = sd_root / PENDING_FILE
         tmp = target.with_suffix(".tmp")
         try:
-            tmp.write_text(
-                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(target)
         except OSError:
             tmp.unlink(missing_ok=True)
@@ -479,10 +426,7 @@ class StagingStore:
             return False
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            self._changes = {
-                Path(d["file_path"]): PendingChange.from_dict(d)
-                for d in data
-            }
+            self._changes = {Path(d["file_path"]): PendingChange.from_dict(d) for d in data}
             self._sd_root = sd_root
             self._autosave_blocked = False
             return bool(self._changes)
@@ -499,7 +443,6 @@ class StagingStore:
                 try:
                     shutil.copy2(path, backup)
                 except OSError:
-                    # Never overwrite the only copy of unreadable/corrupt state.
                     self._autosave_blocked = True
                     log.warning("Corrupt pending file backup failed (%s): %s", path, exc)
                 else:
@@ -508,5 +451,4 @@ class StagingStore:
 
     def delete_disk_file(self) -> None:
         if self._sd_root:
-            p = self._sd_root / PENDING_FILE
-            p.unlink(missing_ok=True)
+            (self._sd_root / PENDING_FILE).unlink(missing_ok=True)

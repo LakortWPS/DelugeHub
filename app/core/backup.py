@@ -10,6 +10,8 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Optional
 import logging
+import ntpath
+import posixpath
 
 from PySide6.QtCore import QThread, Signal
 
@@ -62,9 +64,7 @@ def load_backup_history(backup_dir: Path) -> list[BackupEntry]:
                 ))
                 continue
             except (TypeError, ValueError, OSError) as exc:
-                # One malformed sidecar must not prevent other backups appearing.
                 log.warning("Invalid backup metadata in %s: %s", zf, exc)
-        # ZIP without usable metadata — still include it using its mtime.
         try:
             ts = datetime.fromtimestamp(zf.stat().st_mtime)
             entries.append(BackupEntry(
@@ -109,6 +109,7 @@ def restore_from_backup(zf_path: Path, dest_root: Path,
     """
     restored = 0
     failed = 0
+    root = Path(dest_root).resolve()
     try:
         with zipfile.ZipFile(zf_path, "r") as z:
             names = [n for n in z.namelist()
@@ -119,10 +120,16 @@ def restore_from_backup(zf_path: Path, dest_root: Path,
             total = len(names)
             for i, name in enumerate(names):
                 try:
-                    target = dest_root / name
+                    if ("\\" in name or posixpath.isabs(name)
+                            or ntpath.isabs(name) or ntpath.splitdrive(name)[0]):
+                        raise ValueError("unsafe absolute or platform-specific ZIP path")
+                    target = (root / name).resolve()
+                    target.relative_to(root)
                     target.parent.mkdir(parents=True, exist_ok=True)
+                    target = (root / name).resolve()
+                    target.relative_to(root)
                     with z.open(name) as src, open(target, "wb") as dst:
-                        dst.write(src.read())
+                        shutil.copyfileobj(src, dst)
                     restored += 1
                 except Exception as e:
                     log.error(f"restore failed for {name}: {e}")
@@ -168,7 +175,6 @@ class BackupWorker(QThread):
         filename = f"{ts.strftime('%Y%m%d_%H%M%S')}_{safe_label}.zip"
         zip_path = self.backup_dir / filename
 
-        # Collect all files to backup
         samples_folder = (self.sd_root / "SAMPLES").resolve()
         all_files = []
         for f in self.sd_root.rglob("*"):
@@ -177,7 +183,7 @@ class BackupWorker(QThread):
             if self.exclude_samples:
                 try:
                     f.resolve().relative_to(samples_folder)
-                    continue  # liegt im SAMPLES-Ordner → überspringen
+                    continue
                 except ValueError:
                     pass
             all_files.append(f)
@@ -195,13 +201,9 @@ class BackupWorker(QThread):
                     try:
                         arcname = str(f.relative_to(self.sd_root)).replace("\\", "/")
                         try:
-                            # Standard path — works for most files
                             zf.write(f, arcname)
                         except OSError as e:
                             if e.errno == 22:
-                                # [Errno 22] Invalid argument — common on Windows when
-                                # zipfile.write() reads FAT32 files with incompatible
-                                # timestamps or metadata. Fall back to manual read.
                                 data = f.read_bytes()
                                 zi = zipfile.ZipInfo(arcname)
                                 zi.compress_type = zipfile.ZIP_DEFLATED
@@ -215,7 +217,6 @@ class BackupWorker(QThread):
                     pct = int((i + 1) / max(total, 1) * 95)
                     self.progress.emit(pct, f"Backup: {f.name}")
 
-                # Write metadata
                 meta = {
                     "timestamp": ts.isoformat(),
                     "label": self.label,
@@ -227,11 +228,11 @@ class BackupWorker(QThread):
                 }
                 zf.writestr(BACKUP_META_FILE, json.dumps(meta, indent=2))
         except Exception:
-            zip_path.unlink(missing_ok=True)  # Aufräumen bei Fehler
+            zip_path.unlink(missing_ok=True)
             raise
 
         if self._cancelled:
-            zip_path.unlink(missing_ok=True)  # Aufräumen bei Abbruch
+            zip_path.unlink(missing_ok=True)
 
         self.progress.emit(100, "Backup abgeschlossen.")
         return zip_path
