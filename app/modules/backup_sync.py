@@ -79,6 +79,7 @@ class CardDiffWorker(QThread):
 
 
 class BackupSyncModule(QWidget):
+    request_rescan = Signal()
     def __init__(self):
         super().__init__()
         self._sd_root: Optional[Path] = None
@@ -355,13 +356,15 @@ class BackupSyncModule(QWidget):
             f"✅  {result['restored']} Dateien wiederhergestellt"
             + (f"  |  ⚠ {result['failed']} Fehler" if result["failed"] else "")
         )
+        if result.get("restored", 0) and self._sd_root is not None:
+            self.request_rescan.emit()
 
     def _on_restore_error(self, msg: str):
         self._progress.setVisible(False)
         self._restore_btn.setEnabled(True)
         QMessageBox.critical(self, "Restore-Fehler", msg)
 
-    # ── History ────────────────────────────────────────────────────────────
+    # ── History ───────────────────────────────────────────────────────────
     def _load_history(self):
         if not self._backup_dir:
             return
@@ -420,7 +423,7 @@ class BackupSyncModule(QWidget):
             info += f"\n📋 {entry.notes}"
         self._backup_info.setText(info)
 
-    # ── Restore ────────────────────────────────────────────────────────────
+    # ── Restore ───────────────────────────────────────────────────────────
     def _restore_selected(self):
         rows = self._history_table.selectedItems()
         if not rows:
