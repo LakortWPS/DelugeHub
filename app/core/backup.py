@@ -64,9 +64,7 @@ def load_backup_history(backup_dir: Path) -> list[BackupEntry]:
                 ))
                 continue
             except (TypeError, ValueError, OSError) as exc:
-                # One malformed sidecar must not prevent other backups appearing.
                 log.warning("Invalid backup metadata in %s: %s", zf, exc)
-        # ZIP without usable metadata — still include it using its mtime.
         try:
             ts = datetime.fromtimestamp(zf.stat().st_mtime)
             entries.append(BackupEntry(
@@ -122,17 +120,12 @@ def restore_from_backup(zf_path: Path, dest_root: Path,
             total = len(names)
             for i, name in enumerate(names):
                 try:
-                    # ZIP names are untrusted. Reject platform-specific absolute
-                    # paths, then resolve against the selected root so traversal
-                    # and existing symlinked parents cannot escape it.
                     if ("\\" in name or posixpath.isabs(name)
                             or ntpath.isabs(name) or ntpath.splitdrive(name)[0]):
                         raise ValueError("unsafe absolute or platform-specific ZIP path")
                     target = (root / name).resolve()
                     target.relative_to(root)
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    # Recheck after creating parents in case a parent resolves
-                    # through a symlink.
                     target = (root / name).resolve()
                     target.relative_to(root)
                     with z.open(name) as src, open(target, "wb") as dst:
@@ -147,3 +140,99 @@ def restore_from_backup(zf_path: Path, dest_root: Path,
     except Exception as e:
         log.error(f"restore_from_backup error: {e}")
     return {"restored": restored, "failed": failed}
+
+
+class BackupWorker(QThread):
+    progress = Signal(int, str)
+    finished = Signal(Path)
+    error = Signal(str)
+
+    def __init__(self, sd_root: Path, backup_dir: Path, label: str, notes: str = "",
+                 exclude_samples: bool = False):
+        super().__init__()
+        self.sd_root = sd_root
+        self.backup_dir = backup_dir
+        self.label = label
+        self.notes = notes
+        self.exclude_samples = exclude_samples
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        try:
+            result = self._do_backup()
+            if not self._cancelled:
+                self.finished.emit(result)
+        except Exception as e:
+            self.error.emit(str(e))
+
+    def _do_backup(self) -> Path:
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now()
+        safe_label = "".join(c for c in self.label if c.isalnum() or c in "-_ ")
+        filename = f"{ts.strftime('%Y%m%d_%H%M%S')}_{safe_label}.zip"
+        zip_path = self.backup_dir / filename
+
+        samples_folder = (self.sd_root / "SAMPLES").resolve()
+        all_files = []
+        for f in self.sd_root.rglob("*"):
+            if not f.is_file() or f.name in IGNORE_PATTERNS:
+                continue
+            if self.exclude_samples:
+                try:
+                    f.resolve().relative_to(samples_folder)
+                    continue
+                except ValueError:
+                    pass
+            all_files.append(f)
+
+        total = len(all_files)
+        self.progress.emit(0, f"Starte Backup ({total} Dateien)…")
+
+        file_count = 0
+        try:
+            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED,
+                                 compresslevel=6, allowZip64=True) as zf:
+                for i, f in enumerate(all_files):
+                    if self._cancelled:
+                        break
+                    try:
+                        arcname = str(f.relative_to(self.sd_root)).replace("\\", "/")
+                        try:
+                            zf.write(f, arcname)
+                        except OSError as e:
+                            if e.errno == 22:
+                                data = f.read_bytes()
+                                zi = zipfile.ZipInfo(arcname)
+                                zi.compress_type = zipfile.ZIP_DEFLATED
+                                zf.writestr(zi, data)
+                            else:
+                                raise
+                        file_count += 1
+                    except Exception as e:
+                        log.warning(f"backup skip {f}: {e}")
+
+                    pct = int((i + 1) / max(total, 1) * 95)
+                    self.progress.emit(pct, f"Backup: {f.name}")
+
+                meta = {
+                    "timestamp": ts.isoformat(),
+                    "label": self.label,
+                    "sd_root": str(self.sd_root),
+                    "file_count": file_count,
+                    "notes": self.notes,
+                    "exclude_samples": self.exclude_samples,
+                    "version": "1.0",
+                }
+                zf.writestr(BACKUP_META_FILE, json.dumps(meta, indent=2))
+        except Exception:
+            zip_path.unlink(missing_ok=True)
+            raise
+
+        if self._cancelled:
+            zip_path.unlink(missing_ok=True)
+
+        self.progress.emit(100, "Backup abgeschlossen.")
+        return zip_path
