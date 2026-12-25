@@ -129,3 +129,6 @@ Keine offenen Punkte aus dem Review vom 2026-11-12. Neue Punkte hier eintragen, 
 - **Bugs:** `systematic-debugging` → Fix → `verification-before-completion`
 - **Code Review:** `requesting-code-review` / `engineering:code-review`
 - **Fertig stellen:** `finishing-a-development-branch`
+
+
+> Hinweis: Restore-Dialog und „Save All“-Schaltfläche werden in der aktuellen `main_window.py` nicht angeboten; Änderungen werden über das jeweilige Pending-Panel angewendet.
