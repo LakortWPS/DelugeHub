@@ -97,6 +97,9 @@ def test_synth_editor_preserves_unknown_osc_types_and_selects_root_volume(tmp_pa
     assert editor._osc1_type.current == "user-wave"
     assert editor._osc2_type.current == "custom"
     assert editor._param_sliders["volume"].value == int("40000000", 16) / 0xFFFFFFFF, getattr(editor._status, "text", None)
+    source = (ROOT / "app/modules/synth_editor.py").read_text(encoding="utf-8")
+    assert '"volume": "./volume"' in source
+    assert '"volume": ".//volume"' not in source
 
 
 def test_restore_completion_requests_rescan_only_after_successful_restore():

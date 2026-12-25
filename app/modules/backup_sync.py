@@ -90,6 +90,18 @@ class BackupSyncModule(QWidget):
         self._diff_worker = None
         self._build_ui()
 
+    def shutdown(self):
+        """Cancel and reap workers before Qt destroys this module."""
+        diff = self._diff_worker
+        if diff is not None and diff.isRunning():
+            diff.cancel()
+        backup = self._worker
+        if backup is not None and backup.isRunning() and hasattr(backup, "cancel"):
+            backup.cancel()
+        for worker in (self._worker, self._restore_worker, self._diff_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(5000)
+
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 16)

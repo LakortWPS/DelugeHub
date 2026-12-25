@@ -385,9 +385,16 @@ class BatchHubModule(QWidget):
         super().__init__()
         self._index: Optional[SDCardIndex] = None
         self._worker = None
+        self._simple_worker = None
         self._staging: Optional[StagingStore] = None
         self._history = None
         self._build_ui()
+
+    def shutdown(self):
+        """Reap workers before Qt destroys this module."""
+        for worker in (self._worker, self._simple_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(5000)
 
     def _build_ui(self):
         root = QVBoxLayout(self)

@@ -296,6 +296,12 @@ class SampleManagerModule(QWidget):
         self._hash_worker = None
         self._build_ui()
 
+    def shutdown(self):
+        """Reap the hash worker before Qt destroys this module."""
+        worker = self._hash_worker
+        if worker is not None and worker.isRunning():
+            worker.wait(5000)
+
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 24, 28, 16)

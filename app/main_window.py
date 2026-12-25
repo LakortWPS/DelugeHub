@@ -118,13 +118,14 @@ class MainWindow(QMainWindow):
             worker.cancel()
             worker.wait()
         for module in self._modules.values():
-            shutdown = getattr(module, "shutdown", None)
-            if shutdown is not None:
-                shutdown()
             pack_worker = getattr(module, "_pack_worker", None)
             if pack_worker is not None and pack_worker.isRunning():
                 pack_worker.cancel()
-                pack_worker.wait()
+            shutdown = getattr(module, "shutdown", None)
+            if shutdown is not None:
+                shutdown()
+            if pack_worker is not None and pack_worker.isRunning():
+                pack_worker.wait(5000)
         super().closeEvent(event)
 
     # ── Settings persistence ───────────────────────────────────────────────

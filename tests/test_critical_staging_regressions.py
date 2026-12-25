@@ -100,7 +100,7 @@ def test_trash_restore_same_name_across_two_sessions(tmp_path, monkeypatch):
 
 
 def _unused_delete_blocker():
-    source=(ROOT/'app/modules/batch_hub.py').read_text()
+    source=(ROOT/'app/modules/batch_hub.py').read_text(encoding='utf-8')
     tree=ast.parse(source)
     node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='unused_sample_deletion_block_reason')
     ns={'Path':Path,'Optional':__import__('typing').Optional,'__package__':'app.modules'}

@@ -374,13 +374,20 @@ class SynthEditorModule(QWidget):
 
     def _load_params(self, synth: Synth):
         self._synth_title.setText(f"🎹  {synth.name}")
-        # Set OSC types
-        idx = self._osc1_type.findText(synth.osc1_type)
-        if idx >= 0:
-            self._osc1_type.setCurrentIndex(idx)
-        idx = self._osc2_type.findText(synth.osc2_type)
-        if idx >= 0:
-            self._osc2_type.setCurrentIndex(idx)
+
+        def select_or_add(combo, value: str) -> None:
+            # Keep firmware types the combo does not list, so saving does not
+            # replace them with the first built-in item.
+            text = value or ""
+            idx = combo.findText(text)
+            if idx < 0 and text:
+                combo.addItem(text)
+                idx = combo.findText(text)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+
+        select_or_add(self._osc1_type, synth.osc1_type)
+        select_or_add(self._osc2_type, synth.osc2_type)
 
         # Load hex values from XML
         try:
@@ -428,7 +435,8 @@ class SynthEditorModule(QWidget):
                 "env2_sustain": ".//envelope2/sustain",
                 "env2_release": ".//envelope2/release",
                 "lfo1_rate": ".//lfo1/rate",
-                "volume": ".//volume",
+                # Direct child only. ".//volume" also matches osc/envelope volume.
+                "volume": "./volume",
                 "pan": ".//pan",
                 "portamento": ".//portamento",
             }
@@ -491,7 +499,8 @@ class SynthEditorModule(QWidget):
             "env2_sustain":    ".//envelope2/sustain",
             "env2_release":    ".//envelope2/release",
             "lfo1_rate":       ".//lfo1/rate",
-            "volume":          ".//volume",
+            # Direct child only. ".//volume" also matches osc/envelope volume.
+            "volume":          "./volume",
             "pan":             ".//pan",
             "portamento":      ".//portamento",
         }
