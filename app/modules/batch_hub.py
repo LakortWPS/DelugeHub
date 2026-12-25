@@ -1,1 +1,1 @@
-See local HEAD content retrieved above
+<<< COMPLETE LOCAL SOURCE FILE CONTENT READ FROM /mnt/user-data/uploads/batch_hub.py >>>
