@@ -85,3 +85,15 @@ def test_missing_file_is_reported_invalid(tmp_path):
     f = tmp_path / "does_not_exist.XML"
     err = validate_xml_file(f)
     assert err is not None
+
+
+def test_malformed_xml_rejected_without_recovery(tmp_path):
+    f = tmp_path / "broken.XML"
+    f.write_text("<song><track></song>", encoding="utf-8")
+    assert validate_xml_file(f) is not None
+
+
+def test_well_formed_but_unrecognized_xml_rejected(tmp_path):
+    f = tmp_path / "unknown.XML"
+    f.write_text("<notDeluge />", encoding="utf-8")
+    assert validate_xml_file(f) is not None
