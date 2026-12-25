@@ -116,27 +116,29 @@ def _parse_xml_robust(file_path: Path) -> Optional[ET.Element]:
 
 
 def validate_xml_file(file_path: Path) -> Optional[str]:
-    """
-    Validate a Deluge XML file using the same robust parser as the rest of
-    the app (_parse_xml_robust).
+    """Validate readable Deluge XML without forgiving malformed structure.
 
-    Returns None if the file is readable/parseable (i.e. DelugeHub and the
-    Deluge itself can read it), or a short error message string if it is
-    genuinely broken.
-
-    NOTE: do NOT use xml.etree.ElementTree.parse() directly here — normal
-    firmware 2.0+ Deluge XML files have multiple top-level elements
-    (<firmwareVersion>, <earliestCompatibleFirmware>, <sound>/<kit>/<song>),
-    which ET.parse() rejects with "junk after document element" even though
-    the file is perfectly valid and readable by the Deluge and the rest of
-    this app.
+    Firmware XML may contain multiple top-level elements, so strict text
+    validation wraps the body in a synthetic root while deliberately avoiding
+    the lxml recovery path used for best-effort indexing.
     """
     try:
-        root = _parse_xml_robust(file_path)
-    except Exception as e:
-        return f"{e}"
-    if root is None:
-        return "Datei konnte nicht gelesen/geparst werden"
+        text, _ = _read_xml(file_path)
+    except Exception as exc:
+        return f"{exc}"
+    error = validate_xml_text_strict(text, context=str(file_path))
+    if error:
+        return error
+    cleaned = _INVALID_XML_RE.sub("", text)
+    cleaned = _BARE_AMP_RE.sub("&amp;", cleaned)
+    body = re.sub(r"<\?xml[^?]*\?>\s*", "", cleaned, count=1)
+    try:
+        wrapper = ET.fromstring(f"<_deluge_root_>{body}</_deluge_root_>")
+    except ET.ParseError as exc:
+        return f"{file_path}: {exc}"
+    recognized = {"song", "kit", "sound"}
+    if not any(child.tag.lower() in recognized for child in wrapper):
+        return f"{file_path}: kein bekanntes Deluge-XML-Element (song/kit/sound)"
     return None
 
 
@@ -180,7 +182,7 @@ _SOUND_TOKEN_RE = re.compile(r"</sound>|<sound(?:\s[^>]*)?>")
 _KITROW_TOKEN_RE = re.compile(r"</kitRow>|<kitRow(?:\s[^>]*)?>")
 _OSC1_OPEN_RE = re.compile(r"<osc1(?:\s[^>]*)?>")
 _SAMPLE_ATTR_RE = re.compile(
-    r"""(?:fileName|filePath)\s*=\s*["']([^"']+)["']"""
+    r"""(?:fileName|filePath)\s*=\s*[\"']([^\"']+)[\"']"""
 )
 _SAMPLE_TEXT_RE = re.compile(
     r"<(?:fileName|filePath|audioFileHolder)>\s*([^<]+?)\s*</(?:fileName|filePath|audioFileHolder)>"
