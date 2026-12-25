@@ -18,6 +18,7 @@ Usage pattern in each module:
         ))
 """
 import itertools
+import uuid
 import json
 import shutil
 import logging
@@ -177,7 +178,13 @@ def move_to_trash(path: Path) -> Path:
     can offer Restore without the in-memory undo stack.
     """
     original = path
-    dest = trash_dir() / f"{path.stem}_{next(_trash_counter):08d}{path.suffix}"
+    folder = trash_dir()
+    # Probe the persistent trash directory as well as the process-local sequence:
+    # counters restart after application restarts.
+    while True:
+        dest = folder / f"{path.stem}_{next(_trash_counter):08d}_{uuid.uuid4().hex}{path.suffix}"
+        if not dest.exists():
+            break
     shutil.move(str(path), str(dest))
     try:
         index = _load_trash_index()
