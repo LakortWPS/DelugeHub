@@ -27,6 +27,7 @@ from ..core.file_ops import (
 )
 from ..core.staging import StagingStore, PendingChange, ChangeType
 from ..core.xml_parser import validate_xml_text
+from ..widgets.table_sort import TableSort
 
 log = logging.getLogger(__name__)
 
@@ -198,7 +199,7 @@ class AudioPlayer:
         except (ImportError, OSError):
             # ImportError: package not installed at all.
             # OSError: sounddevice IS installed but its native PortAudio
-            # library isn't present on this system - it raises that at
+            # library isn't present on this system - it raises at
             # import time, not ImportError. Either way this is the
             # optional audio-preview feature, so it must degrade to
             # "unavailable", not crash the whole app on startup.
@@ -897,6 +898,7 @@ class SampleManagerModule(QWidget):
         layout.addWidget(QLabel("Gleiche Dateien. Wähle pro Gruppe, welche behalten wird."))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+
         inner = QWidget()
         inner_layout = QVBoxLayout(inner)
         combos = []
